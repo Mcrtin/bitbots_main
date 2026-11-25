@@ -96,8 +96,7 @@ def battery_icon(draw: Draw, x: int, y: int, percent: int | None) -> None:
 # Deliberately not inverted: large, permanently lit areas burn in
 # faster on an OLED.
 def header(draw: Draw, title: str, state: RobotState) -> None:
-    NORMAL.draw(draw, (0, 0), state.ip)
-    NORMAL.draw(draw, (NORMAL.width(state.ip) + 4, 0), title)
+    NORMAL.draw(draw, (0, 0), title)
     percent = state.battery.percent
     battery_icon(draw, W - 5, 0, percent)
     text_right(draw, W - 8, 0, "--" if percent is None else str(min(percent, 99)))  # two digits

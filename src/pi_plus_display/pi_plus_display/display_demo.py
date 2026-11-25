@@ -25,7 +25,7 @@ KEYS: dict[str, Key] = {
     "KP_Enter": "center",
     "space": "center",
 }
-SCALE = 6  # window pixels per display pixel
+SCALE = 1  # window pixels per display pixel
 REFRESH_MS = 50
 
 
@@ -85,8 +85,8 @@ def run_window(
     root.resizable(False, False)
     ui["view"] = tk.Label(root, bg="black", bd=0, width=W * SCALE, height=H * SCALE)
     ui["view"].pack(padx=16, pady=(16, 8))
-    hint = "Arrows = joystick    Enter/Space = centre    Q = quit"
-    tk.Label(root, text=hint, fg="#8a8a8a", bg="black").pack(pady=(0, 12))
+    # hint = "Arrows = joystick    Enter/Space = centre    Q = quit"
+    # tk.Label(root, text=hint, fg="#8a8a8a", bg="black").pack(pady=(0, 12))
     del root
 
     def key(event: Any) -> None:

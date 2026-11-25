@@ -67,7 +67,7 @@ def wifi_level(rssi_dbm: int | None) -> int:
 
 
 # One button of the teach page: outlined, filled if selected; if locked a dashed outline (and a ">" if selected)
-def _button(draw: Draw, y: int, selected: bool, locked: bool, title: str, hint: str) -> None:
+def _button(draw: Draw, y: int, selected: bool, locked: bool, title: str) -> None:
     box = (0, y, W - 1, y + 21)
     fill = 1
     if locked:
@@ -83,18 +83,17 @@ def _button(draw: Draw, y: int, selected: bool, locked: bool, title: str, hint: 
         fill = 0
     else:
         draw.rectangle(box, outline=1)
-    NORMAL.draw(draw, (4, y + 3), title, fill)
-    SMALL.draw(draw, (4, y + 14), "LOCKED: GC CONNECTED" if locked else hint, fill)
+    BIG.draw(draw, (4, y + 3), title, fill)
 
 
 # Teaching mode and cheering as two buttons (up/down selects, center presses); page left of STATUS.
 # While the game controller is connected neither button can be pressed, which the buttons show.
 def page_teach(draw: Draw, s: RobotState) -> None:
-    header(draw, "TEACH", s)
+    header(draw, "ACTION", s)
     locked = s.gc_connected
     next_mode = TeachMode.HOLD if s.teach_mode == TeachMode.TEACH else TeachMode.TEACH
     _button(
-        draw, 12, s.teach_button == TeachButton.TEACH, locked, f"TEACH MODE: {s.teach_mode.name}", f"CLICK: {next_mode.name}"
+        draw, 12, s.teach_button == TeachButton.TEACH, locked, f"TEACH: {s.teach_mode.name}"
     )
     _button(
         draw,
@@ -102,7 +101,6 @@ def page_teach(draw: Draw, s: RobotState) -> None:
         s.teach_button == TeachButton.CHEER,
         locked,
         "CHEERING..." if s.cheering else "CHEER",
-        "PLAYING ANIMATION" if s.cheering else "CLICK: CHEER",
     )
 
 
@@ -142,15 +140,17 @@ def page_network(draw: Draw, s: RobotState) -> None:
 def page_system(draw: Draw, s: RobotState) -> None:
     header(draw, "SYSTEM", s)
     rows = [
-        ("CPU", s.cpu_percent, f"{_pct(s.cpu_percent)} {_num(s.cpu_temp_c)}C"),
-        ("RAM", s.ram_percent, _pct(s.ram_percent)),
-        ("GPU", s.gpu_percent, f"{_pct(s.gpu_percent)} {_num(s.gpu_temp_c)}C"),
+        ("CPU", s.cpu_percent, s.cpu_temp_c),
+        ("RAM", s.ram_percent, None),
+        ("GPU", s.gpu_percent, s.gpu_temp_c),
     ]
-    for i, (label, percent, text) in enumerate(rows):
+    for i, (label, percent, temp) in enumerate(rows):
         y = 14 + i * 15
-        SMALL.draw(draw, (0, y + 2), label)
-        bar(draw, 18, y, 62, 9, percent)
-        text_right(draw, W - 1, y + 1, text)
+        NORMAL.draw(draw, (0, y), label)
+        bar(draw, 20, y, 62, 9, percent)
+        text_right(draw, W - 1 - NORMAL.width("--C") - 4, y, _pct(percent))
+        if temp != None:
+            text_right(draw, W - 1, y, _num(temp) + "C")
 
 
 # Battery: percentage of the last hour as a graph, below it voltage, current, power and temperature
@@ -181,8 +181,8 @@ def page_battery(draw: Draw, s: RobotState) -> None:
 
 # Left to right: two pages left of STATUS, then STATUS in the middle, two pages right of it
 STATUS_PAGES: list[Page] = [
-    page_network,
     page_teach,
+    page_network,
     page_behavior,
     page_system,
     page_battery,
