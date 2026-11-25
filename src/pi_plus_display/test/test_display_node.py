@@ -1,6 +1,5 @@
 # Tests for the node's callbacks (display.py); without a running ROS, see conftest.py
 
-import math
 import os
 import sys
 import types
@@ -9,87 +8,61 @@ from types import SimpleNamespace as NS
 import pytest
 
 from pi_plus_display import display
-from pi_plus_display.pages import STATUS_PAGES
-from pi_plus_display.state import RobotState
+from pi_plus_display.pages import HOME_PAGE, STATUS_PAGES, page_teach
+from pi_plus_display.state import RobotState, TeachButton, TeachMode
 
 
 @pytest.fixture
 def node():
     n = object.__new__(display.DisplayNode)  # without the rclpy constructor
     n.state = RobotState()
-    n.page, n.alarm, n._failed, n._battery_low = 0, None, None, False
+    n.page, n.alarm, n._failed, n._battery_low = HOME_PAGE, None, None, False
     return n
 
 
-def test_quat_to_yaw():
-    half = math.sqrt(0.5)
-    assert abs(display.quat_to_yaw(NS(w=half, x=0.0, y=0.0, z=half)) - math.pi / 2) < 1e-9
-    assert display.quat_to_yaw(NS(w=1.0, x=0.0, y=0.0, z=0.0)) == 0.0
-
-
-def test_strategy(node):
-    node.on_strategy(NS(role=3, action=2))
-    assert node.state.role == "STRIKER" and node.state.action == "Going to ball"
+def test_strategy_gives_the_role_named_like_the_message_constant(node):
+    node.on_strategy(NS(role=3, action=2))  # the action is not used
+    assert node.state.role == "STRIKER"
+    for number, name in ((0, "UNDEFINED"), (1, "IDLING"), (4, "SUPPORTER"), (5, "DEFENDER"), (6, "GOALIE")):
+        node.on_strategy(NS(role=number, action=0))
+        assert node.state.role == name
     node.on_strategy(NS(role=99, action=99))
-    assert node.state.role == "?" and node.state.action == "-"
-
-
-def test_pose_confidence_and_trail(node):
-    def msg(x, var):
-        cov = [0.0] * 36
-        cov[0] = cov[7] = cov[35] = var
-        return NS(pose=NS(pose=NS(position=NS(x=x, y=1.0, z=0.0), orientation=NS(w=1.0, x=0.0, y=0.0, z=0.0)), covariance=cov))
-
-    node.on_pose(msg(2.0, 0.0))
-    assert node.state.pose == (2.0, 1.0, 0) and node.state.loc_percent == 100
-    node.on_pose(msg(2.5, 0.25))
-    assert node.state.loc_percent < 100
-    for i in range(50):
-        node.on_pose(msg(float(i), 0.0))
-    assert len(node.state.pose_trail) == display.POSE_TRAIL
-
-
-def test_joint_states_feed_torques_and_history(node):
-    node.on_joint_states(NS(name=["l_calf_joint", "r_calf_joint"], effort=[1.0, -8.0]))
-    node.state.update()
-    assert [(m.name, m.torque_nm) for m in node.state.motors] == [("l-calf", 1.0), ("r-calf", 8.0)]
-    assert node.state.leg_torque_history == [8.0]
+    assert node.state.role == "?"
 
 
 def _diag(name, level, message="OK"):
     return NS(name=name, level=bytes([level]), message=message)
 
 
-# Names as from the aggregator (bitbots_diagnostic) and from livelybot_serial
-def test_diagnostics_servos(node):
-    node.on_diagnostics(
-        NS(
-            status=[
-                _diag("/Robot", 2, "Error"),
-                _diag("/Robot/Camera", 0),
-                _diag("/Robot/Servos", 2, "Error"),
-                _diag("/Robot/Servos/ r_hip_pitch_joint", 0),
-                _diag("/Robot/Servos/ l_calf_joint", 3, "No CAN data"),
-                _diag("/Robot/Servos/ l_hip_pitch_joint", 2, "Fault 0x04"),
-                _diag("/Robot/Servos/ l_thigh_joint", 1, "Torque overload (12 N·m)"),
-            ]
-        )
-    )
-    node.state.update()
-    motors = {m.name: (m.ok, m.error) for m in node.state.motors}
-    assert motors["l-calf"] == (False, "NO RESPONSE")
-    assert motors["l-hip-pitch"] == (False, "FAULT 0X04")
-    assert motors["l-thigh"] == (True, "")  # WARN counts as running
-    assert motors["r-hip-pitch"] == (True, "")
-    node.on_diagnostics(NS(status=[]))  # an empty message changes nothing
-    node.state.update()
-    assert len(node.state.motors) == 4
+GC_ENTRY = "/Robot/Other/Game Controller"
 
 
-def test_diagnostics_level_may_be_int(node):
-    node.on_diagnostics(NS(status=[NS(name="/A/Servos/ m", level=2, message="x")]))
+def test_gc_status_comes_from_the_game_controller_diagnostic(node):
+    def gc(message):
+        return NS(status=[_diag("/Robot", 0), _diag("/Robot/Other", 0), _diag(GC_ENTRY, 0, message)])
+
+    node.on_diagnostics(gc("Connected"))
     node.state.update()
-    assert [(m.name, m.ok, m.error) for m in node.state.motors] == [("m", False, "X")]
+    assert node.state.gc_connected
+    node.on_diagnostics(gc("Lost connection to game controller for 7 sec"))
+    node.state.update()
+    assert not node.state.gc_connected
+    node.on_diagnostics(NS(status=[_diag("/Robot", 0)]))  # no game controller entry at all
+    node.state.update()
+    assert not node.state.gc_connected
+
+
+def test_empty_diagnostics_change_nothing(node):
+    node.on_diagnostics(NS(status=[_diag(GC_ENTRY, 0, "Connected")]))
+    node.on_diagnostics(NS(status=[]))
+    node.state.update()
+    assert node.state.gc_connected
+
+
+def test_diagnostics_level_may_be_an_int(node):
+    node.on_diagnostics(NS(status=[NS(name="/A/B", level=0, message="ok"), NS(name="/A/C", level=0, message="ok")]))
+    node.on_diagnostics(NS(status=[NS(name="/A/B", level=2, message="x"), NS(name="/A/C", level=0, message="ok")]))
+    assert node.alarm[:3] == ("ERROR", "B", "x")
 
 
 def _statuses(**levels):
@@ -140,13 +113,19 @@ def test_alarm_again_after_recovery(node):
 
 
 def test_joystick_pages_wrap_and_clear_alarm(node):
+    node.page = 0
     node.raise_alarm("X", "a", "b")
     node.joystick("left")
     assert node.page == len(STATUS_PAGES) - 1 and node.alarm is None
     node.joystick("right")
     assert node.page == 0
-    node.joystick("center")
+    node.joystick("center")  # no effect outside the teach page
+    node.joystick("up")
     assert node.page == 0
+
+
+def test_node_starts_on_the_status_page():
+    assert STATUS_PAGES[HOME_PAGE].__name__ == "page_behavior"
 
 
 def test_render_always_returns_an_image(node, monkeypatch):
@@ -180,7 +159,7 @@ def test_on_frame_handles_keys_and_sends_image(node):
 
     node.uart = Board()
     node._on_frame()
-    assert node.page == 1 and len(node.uart.sent) == 1
+    assert node.page == HOME_PAGE + 1 and len(node.uart.sent) == 1
 
 
 def test_uart_errors_are_fatal(node):
@@ -201,14 +180,6 @@ def test_uart_errors_are_fatal(node):
         node.uart = Broken(fail_on)
         with pytest.raises(display.FatalError, match=text):
             node._on_frame()
-
-
-def test_game_state_messages_mean_connected(node):
-    node.state.update()
-    assert not node.state.gc_connected  # without a game controller
-    node.on_game_state(NS())
-    node.state.update()
-    assert node.state.gc_connected
 
 
 # ------------------------------------------------------------- Low battery alarm
@@ -254,7 +225,7 @@ def test_node_and_board_talk_through_the_protocol(node):
     assert ser.image().tobytes() == node.render().convert("1").tobytes()  # the board shows what the node renders
     ser.press("right")  # board key -> key frame -> page change -> new image
     node._on_frame()
-    assert node.page == 1
+    assert node.page == HOME_PAGE + 1
     assert ser.image().tobytes() == node.render().convert("1").tobytes()
 
 
@@ -346,3 +317,194 @@ def test_main_exits_quietly_on_ctrl_c(monkeypatch, capsys):
     monkeypatch.setattr(display, "DisplayNode", lambda: node)
     display.main()  # no SystemExit
     assert capsys.readouterr().err == "" and node.destroyed
+
+
+# ------------------------------------------------------------- Teach mode
+
+
+class _Future:
+    def __init__(self):
+        self.callbacks = []
+
+    def add_done_callback(self, callback):
+        self.callbacks.append(callback)
+
+    def finish(self, result=None, error=None):
+        self._result, self._error = result, error
+        for callback in self.callbacks:
+            callback(self)
+
+    def result(self):
+        if self._error:
+            raise self._error
+        return self._result
+
+
+class _TeachClient:
+    def __init__(self, ready=True):
+        self.ready, self.requests, self.futures = ready, [], []
+
+    def service_is_ready(self):
+        return self.ready
+
+    def call_async(self, request):
+        self.requests.append(request.state)
+        self.futures.append(_Future())
+        return self.futures[-1]
+
+
+class _AnimationClient:
+    def __init__(self, ready=True):
+        self.ready, self.goals, self.futures = ready, [], []
+
+    def server_is_ready(self):
+        return self.ready
+
+    def send_goal_async(self, goal):
+        self.goals.append((goal.animation, goal.hcm))
+        self.futures.append(_Future())
+        return self.futures[-1]
+
+
+def _goal_handle(accepted=True):
+    result = _Future()
+    return NS(accepted=accepted, get_result_async=lambda: result), result
+
+
+@pytest.fixture
+def teach(node, monkeypatch):
+    # the ROS types are not importable here: stand-ins with plain request and goal objects
+    monkeypatch.setattr(display, "SetTeachingMode", types.SimpleNamespace(Request=lambda: NS(state=None)))
+    monkeypatch.setattr(display, "PlayAnimation", types.SimpleNamespace(Goal=lambda: NS(animation=None, hcm=None)))
+    node._teach_client = _TeachClient()
+    node._animation_client = _AnimationClient()
+    node.page = STATUS_PAGES.index(page_teach)
+    return node
+
+
+def test_center_on_the_teach_page_cycles_off_teach_hold_teach(teach):
+    modes = []
+    for _ in range(3):
+        teach.joystick("center")
+        modes.append(teach._teach_client.requests[-1])
+        teach._teach_client.futures[-1].finish(NS(success=True))
+    assert modes == [TeachMode.TEACH, TeachMode.HOLD, TeachMode.TEACH]  # TEACH -> HOLD -> TEACH
+    assert teach.state.teach_mode == TeachMode.TEACH
+
+
+def test_teach_mode_is_only_updated_when_the_service_agrees(teach):
+    teach.joystick("center")
+    teach._teach_client.futures[-1].finish(NS(success=False))
+    assert teach.state.teach_mode == TeachMode.OFF
+    assert teach.alarm[:3] == ("TEACH", "Switch rejected", "-> TEACH")
+    teach.joystick("center")
+    teach._teach_client.futures[-1].finish(error=RuntimeError("service died"))
+    assert teach.state.teach_mode == TeachMode.OFF and teach.alarm[1] == "Service error"
+
+
+def test_teach_mode_service_not_ready_raises_an_alarm_and_sends_nothing(teach):
+    teach._teach_client.ready = False
+    teach.joystick("center")
+    assert teach._teach_client.requests == []
+    assert teach.alarm[:3] == ("TEACH", "HCM service", "not ready")
+
+
+def test_leaving_the_teach_page_switches_the_mode_off(teach):
+    teach.state.teach_mode = TeachMode.TEACH
+    teach.joystick("right")
+    assert teach._teach_client.requests == [TeachMode.OFF]
+    assert STATUS_PAGES[teach.page].__name__ == "page_behavior"
+    teach._teach_client.futures[-1].finish(NS(success=True))
+    assert teach.state.teach_mode == TeachMode.OFF
+
+
+def test_leaving_the_teach_page_when_off_sends_nothing_and_center_elsewhere_does_nothing(teach):
+    teach.joystick("left")
+    assert teach._teach_client.requests == []
+    teach.page = HOME_PAGE
+    teach.joystick("center")
+    assert teach._teach_client.requests == []
+
+
+# ------------------------------------------------------------- Cheer button
+
+
+def test_down_selects_cheer_and_switches_the_teach_mode_off_up_selects_teach_again(teach):
+    teach.state.teach_mode = TeachMode.TEACH
+    teach.joystick("down")
+    assert teach.state.teach_button == TeachButton.CHEER
+    assert teach._teach_client.requests == [TeachMode.OFF]
+    teach._teach_client.futures[-1].finish(NS(success=True))
+    assert teach.state.teach_mode == TeachMode.OFF
+    teach.joystick("down")  # already selected: nothing happens
+    assert teach._teach_client.requests == [TeachMode.OFF]
+    teach.joystick("up")
+    assert teach.state.teach_button == TeachButton.TEACH
+    teach.joystick("up")
+    assert teach.state.teach_button == TeachButton.TEACH
+    assert teach._teach_client.requests == [TeachMode.OFF]  # no new request
+
+
+def test_selecting_cheer_with_the_teach_mode_off_sends_no_request(teach):
+    teach.joystick("down")
+    assert teach.state.teach_button == TeachButton.CHEER and teach._teach_client.requests == []
+
+
+def test_center_on_cheer_plays_the_cheering_animation_once(teach):
+    teach.joystick("down")
+    teach.joystick("center")
+    assert teach._animation_client.goals == [("cheering", False)]
+    assert teach.state.cheering
+    teach.joystick("center")  # while it plays
+    assert len(teach._animation_client.goals) == 1
+    handle, result = _goal_handle()
+    teach._animation_client.futures[-1].finish(handle)
+    assert teach.state.cheering  # accepted, still playing
+    result.finish(NS(result=NS(successful=True)))
+    assert not teach.state.cheering and teach.alarm is None
+    teach.joystick("center")  # can be played again
+    assert len(teach._animation_client.goals) == 2
+
+
+def test_cheering_problems_raise_an_alarm_and_free_the_button(teach):
+    teach.joystick("down")
+    teach._animation_client.ready = False
+    teach.joystick("center")
+    assert teach._animation_client.goals == [] and not teach.state.cheering
+    assert teach.alarm[:3] == ("CHEER", "Animation server", "not ready")
+    teach._animation_client.ready = True
+    cases = {
+        "rejected": (lambda f: f.finish(_goal_handle(accepted=False)[0]), "Cheer rejected"),
+        "service error": (lambda f: f.finish(error=RuntimeError("down")), "Animation error"),
+    }
+    for name, (act, line1) in cases.items():
+        teach.joystick("center")
+        act(teach._animation_client.futures[-1])
+        assert not teach.state.cheering and teach.alarm[1] == line1, name
+    teach.joystick("center")  # accepted, but the animation fails
+    handle, result = _goal_handle()
+    teach._animation_client.futures[-1].finish(handle)
+    result.finish(NS(result=NS(successful=False)))
+    assert not teach.state.cheering and teach.alarm[1] == "Cheering failed"
+
+
+def test_nothing_can_be_pressed_while_the_game_controller_is_connected(teach):
+    teach.state.gc_connected = True
+    teach.joystick("center")  # teach button selected
+    assert teach._teach_client.requests == []
+    teach.joystick("down")  # selecting still works
+    assert teach.state.teach_button == TeachButton.CHEER
+    teach.joystick("center")
+    assert teach._animation_client.goals == [] and not teach.state.cheering
+    teach.state.gc_connected = False  # as soon as it disconnects, the buttons work again
+    teach.joystick("center")
+    assert teach._animation_client.goals == [("cheering", False)]
+
+
+def test_leaving_the_teach_page_resets_the_selection(teach):
+    teach.joystick("down")
+    teach.joystick("right")
+    assert teach.state.teach_button == TeachButton.TEACH
+    assert STATUS_PAGES[teach.page].__name__ == "page_behavior"
+    teach.joystick("down")  # up and down mean nothing on other pages
+    assert teach.state.teach_button == TeachButton.TEACH and teach.page == HOME_PAGE

@@ -1,9 +1,18 @@
 # Connection to the status board (STM32 with custom firmware, SSD1309 display) over UART, 8N1.
 # Each direction has exactly one message of fixed length:
-#   robot -> board: AA, 1024-byte image in SSD1309 layout, CRC-8
-#   board -> robot: AA, key code, CRC-8
-# AA is the marker for resynchronising after an error; the CRC-8 (over everything after the marker) checks the content.
-# A frame is only accepted if the CRC matches; otherwise only the marker is dropped and the search continues.
+#   robot -> board: image, 1024 bytes in SSD1309 layout
+#   board -> robot: key code, 1 byte
+# Both are sent as   AA | CRC-8 as two nibbles | COBS(payload) XOR AA | AA
+# COBS (Consistent Overhead Byte Stuffing, Cheshire & Baker 1999) rewrites the bytes so that no 00 occurs in them:
+# every 00 is replaced by a length byte that points to the next 00. It adds at most 1 byte per 254, so the
+# frame length is bounded whatever the data is. XORing the result with AA turns the absent 00 into an absent AA,
+# so AA never occurs inside a frame and every AA on the line is a frame delimiter (leading and trailing).
+# The CRC-8 is computed over the bytes as they are sent (the COBS part after the XOR), so a flipped bit anywhere in
+# the frame body, including a COBS length byte, is a single-bit error that the CRC always catches. It is sent first,
+# as two bytes 0x0_ (high nibble, low nibble), because a plain CRC byte could be AA.
+# A receiver works byte by byte with constant work per byte: it decodes the COBS bytes and runs the CRC over them, and
+# at the closing AA accepts the frame if its blocks end exactly there, it decoded to the expected length and the CRC
+# matches. A frame is at most 1033 bytes for the image (89.7 ms at 115200 baud), whatever the image looks like.
 # The image is sent on change and otherwise once per second (REFRESH_S), so the board heals itself after
 # disturbances. There are no acknowledgements. Key codes: JOYSTICK_KEYS; only key presses are sent.
 # The frames are a proposal and must be agreed with the firmware.
@@ -14,7 +23,8 @@ from typing import Literal, Protocol
 
 from PIL import Image
 
-MAGIC = 0xAA
+MAGIC = 0xAA  # frame delimiter, never occurs inside a frame
+_XOR_MAGIC = bytes(i ^ MAGIC for i in range(256))
 
 WIDTH, HEIGHT = 128, 64
 PAGES = HEIGHT // 8  # SSD1309 in page mode: 8 pages of 8 rows
@@ -72,8 +82,31 @@ def crc8(data: bytes | bytearray) -> int:
     return crc
 
 
+# COBS: the data without any 00. Each block is a code byte (1 + number of data bytes before the next 00, or 255 for a
+# full block of 254 bytes without 00) followed by those data bytes; the 00 that ended a block is not sent.
+def cobs_encode(data: bytes) -> bytes:
+    out = bytearray()
+    block = bytearray()
+    for byte in data:
+        if len(block) == 254:  # a full block is only closed when more data follows
+            out.append(255)
+            out += block
+            block.clear()
+        if byte == 0:
+            out.append(len(block) + 1)
+            out += block
+            block.clear()
+        else:
+            block.append(byte)
+    out.append(len(block) + 1)
+    out += block
+    return bytes(out)
+
+
 def _frame(payload: bytes) -> bytes:
-    return bytes([MAGIC]) + payload + bytes([crc8(payload)])
+    wire = cobs_encode(payload).translate(_XOR_MAGIC)
+    crc = crc8(wire)
+    return bytes([MAGIC, crc >> 4, crc & 0x0F]) + wire + bytes([MAGIC])
 
 
 def image_frame(data: bytes) -> bytes:
@@ -86,32 +119,63 @@ def joystick_frame(key: Key) -> bytes:
 
 
 class FrameParser:
-    # Finds frames AA, payload_len bytes, CRC-8 in a byte stream. Incomplete frames stay in the buffer;
-    # on a wrong CRC only the marker is dropped and the search continues from the next byte.
+    # Byte-by-byte receiver for frames AA | CRC nibbles | COBS(payload_len bytes) XOR AA | AA (see top). The closing AA
+    # finishes a frame, which is accepted if its blocks end exactly there, it decoded to payload_len bytes and the
+    # CRC over the received bytes matches. Every AA also starts a new frame, so garbage before a frame costs nothing.
 
     def __init__(self, payload_len: int) -> None:
-        self._payload_len = payload_len
-        self._buf = bytearray()
+        self._size = payload_len
+        self._reset()
 
-    # Returns the payloads of all complete, valid frames
+    def _reset(self) -> None:
+        self._data = bytearray()
+        self._nibbles = bytearray()  # the two CRC bytes at the start of the frame
+        self._crc = 0  # CRC over the received COBS bytes
+        self._left = 0  # data bytes left in the current block
+        self._zero_follows = False  # the previous block ended with a 00 that is part of the data
+        self._started = False  # bytes received since the last AA
+        self._bad = False  # invalid or too long, wait for the next AA
+
+    def _complete(self) -> bool:
+        return (
+            self._started
+            and not self._bad
+            and self._left == 0
+            and len(self._data) == self._size
+            and len(self._nibbles) == 2
+            and self._crc == (self._nibbles[0] << 4 | self._nibbles[1])
+        )
+
+    # Returns the payloads of all frames completed by data that have a valid CRC
     def feed(self, data: bytes) -> list[bytes]:
-        self._buf += data
-        size = self._payload_len + 2
-        frames: list[bytes] = []
-        while True:
-            start = self._buf.find(MAGIC)
-            if start < 0:
-                self._buf.clear()
-                return frames
-            del self._buf[:start]
-            if len(self._buf) < size:
-                return frames
-            payload = bytes(self._buf[1 : size - 1])
-            if crc8(payload) == self._buf[size - 1]:
-                frames.append(payload)
-                del self._buf[:size]
-            else:
-                del self._buf[:1]
+        payloads: list[bytes] = []
+        for byte in data:
+            if byte == MAGIC:
+                if self._complete():
+                    payloads.append(bytes(self._data))
+                self._reset()
+                continue
+            self._started = True
+            if self._bad:
+                continue
+            if len(self._nibbles) < 2:  # the CRC comes first
+                if byte > 0x0F:
+                    self._bad = True
+                else:
+                    self._nibbles.append(byte)
+                continue
+            self._crc = _CRC8_TABLE[self._crc ^ byte]
+            byte ^= MAGIC  # now a COBS byte, never 00
+            if self._left:
+                self._data.append(byte)
+                self._left -= 1
+            else:  # a code byte
+                if self._zero_follows:
+                    self._data.append(0)
+                self._left, self._zero_follows = byte - 1, byte != 255
+            if len(self._data) > self._size:
+                self._bad = True
+        return payloads
 
 
 # Counterpart of the board: rebuilds the display contents from the image frames

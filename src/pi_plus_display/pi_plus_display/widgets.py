@@ -1,4 +1,4 @@
-# Reusable building blocks: fonts, header, battery, bars, page dots
+# Reusable building blocks: fonts, header, icons, bars, page dots
 
 from collections.abc import Sequence
 
@@ -96,8 +96,8 @@ def battery_icon(draw: Draw, x: int, y: int, percent: int | None) -> None:
 # Deliberately not inverted: large, permanently lit areas burn in
 # faster on an OLED.
 def header(draw: Draw, title: str, state: RobotState) -> None:
-    NORMAL.draw(draw, (0, 0), state.wlan_ip)
-    NORMAL.draw(draw, (NORMAL.width(state.wlan_ip) + 4, 0), title)
+    NORMAL.draw(draw, (0, 0), state.ip)
+    NORMAL.draw(draw, (NORMAL.width(state.ip) + 4, 0), title)
     percent = state.battery.percent
     battery_icon(draw, W - 5, 0, percent)
     text_right(draw, W - 8, 0, "--" if percent is None else str(min(percent, 99)))  # two digits
@@ -124,7 +124,24 @@ def bar(draw: Draw, x: int, y: int, w: int, h: int, percent: float | None) -> No
         draw.rectangle((x + 2, y + 2, x + 1 + inner, y + h - 3), fill=1)
 
 
-# Row 'label   value' with a small label and the value in the default font
-def label_value(draw: Draw, y: int, label: str, value: str, x_value: int = 26) -> None:
-    SMALL.draw(draw, (0, y + 1), label)
-    NORMAL.draw(draw, (x_value, y), value)
+# Check mark in a size x size box (top left x, y)
+def check_icon(draw: Draw, x: int, y: int, size: int = 9) -> None:
+    draw.line([(x, y + size // 2), (x + size // 3, y + size - 1), (x + size - 1, y)], fill=1, width=2)
+
+
+# Cross in a size x size box (top left x, y)
+def cross_icon(draw: Draw, x: int, y: int, size: int = 9) -> None:
+    draw.line((x, y, x + size - 1, y + size - 1), fill=1, width=2)
+    draw.line((x, y + size - 1, x + size - 1, y), fill=1, width=2)
+
+
+WIFI_ICON_W, WIFI_ICON_H = 13, 10
+
+
+# Wi-Fi symbol (dot and arcs, top left x, y): level 0..3 is the number of arcs, so 0 is only the dot
+def wifi_icon(draw: Draw, x: int, y: int, level: int) -> None:
+    cx, cy = x + WIFI_ICON_W // 2, y + WIFI_ICON_H - 1
+    draw.rectangle((cx - 1, cy - 1, cx, cy), fill=1)
+    for i, radius in enumerate((4, 7, 10)):
+        if i < level:
+            draw.arc((cx - radius, cy - radius, cx + radius, cy + radius), 225, 315, fill=1, width=2)

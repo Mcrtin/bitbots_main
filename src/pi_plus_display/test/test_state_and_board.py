@@ -1,8 +1,11 @@
-# Tests for pages and RobotState; run without ROS and without the board
+# Tests for the pages and RobotState; run without ROS and without the board
 
-from pi_plus_display.hardware_interfaces import Battery, NetIface
-from pi_plus_display.pages import STATUS_PAGES, render_status
-from pi_plus_display.state import Group, Motor, Pose, RobotState
+import pytest
+
+from pi_plus_display import pages
+from pi_plus_display.hardware_interfaces import Battery, Gpu, Link, Wlan
+from pi_plus_display.pages import HOME_PAGE, STATUS_PAGES, render_status, wifi_level
+from pi_plus_display.state import BATTERY_HISTORY, BATTERY_SAMPLE_S, RobotState, TeachButton, TeachMode
 
 
 class Clock:
@@ -13,20 +16,21 @@ class Clock:
         return self.t
 
 
-def _group_of(i: int) -> Group:  # like the motor list: 6 left, 6 right, then arms
-    return "left_leg" if i < 6 else "right_leg" if i < 12 else "arms"
-
-
 def _full_state():
-    s = RobotState(gc_connected=True, role="STRIKER", action="Going to ball")
-    s.loc_percent, s.pose, s.pose_trail = 78, Pose(1.3, -0.8, 45), [(0.0, 0.0), (1.0, -0.5)]
+    s = RobotState(gc_connected=True, role="STRIKER")
     s.battery = Battery(23.4, 72, 3.2, 31.0)
-    s.cpu_percent, s.cpu_temp_c, s.ram_percent, s.wifi_rssi = 63, 71, 48, -58
-    s.motors = [Motor(i + 1, f"m{i}", _group_of(i), torque_nm=i * 1.5) for i in range(12)]
-    s.motors[3] = Motor(4, "l-calf", "left_leg", ok=False, error="NO RESPONSE")
-    s.leg_torque_history = [1.0, 5.0, 12.0, 3.0]
-    s.net_ifaces = [NetIface("wlan0", True, "172.20.1.13", 12500.0, 3100.0), NetIface("can0", False)]
+    s.battery_history = [100 - i // 4 for i in range(120)]
+    s.cpu_percent, s.cpu_temp_c, s.ram_percent, s.gpu_percent, s.gpu_temp_c = 63, 71, 48, 35, 55
+    s.lan = Link("eth0", True, "192.168.100.23")
+    s.wlan = Wlan("wlan0", True, "172.20.1.13", "HULKs-Robots-5G", -58)
     return s
+
+
+def _page(page, state):
+    return render_status(state, STATUS_PAGES.index(page)).tobytes()
+
+
+# ------------------------------------------------------------- Pages
 
 
 def test_all_status_pages_render_empty_and_full():
@@ -37,86 +41,195 @@ def test_all_status_pages_render_empty_and_full():
             assert img.getbbox() is not None
 
 
-def test_wlan_ip_comes_from_net_ifaces():
-    assert RobotState().wlan_ip == "-"
-    assert _full_state().wlan_ip == "172.20.1.13"
+def test_status_page_is_in_the_middle_with_two_pages_on_each_side():
+    assert len(STATUS_PAGES) == 5
+    assert STATUS_PAGES[2] is pages.page_behavior and HOME_PAGE == 2
+    assert STATUS_PAGES[HOME_PAGE - 1] is pages.page_teach  # the teach page stays right next to STATUS
+
+
+def test_removed_pages_are_gone():
+    names = {page.__name__ for page in STATUS_PAGES}
+    assert names.isdisjoint({"page_field", "page_motors", "page_load", "page_load_history"})
+
+
+def test_status_page_shows_role_gc_icon_and_ip():
+    s = _full_state()
+    base = _page(pages.page_behavior, s)
+    s.gc_connected = False
+    assert _page(pages.page_behavior, s) != base  # check mark vs cross
+    s.gc_connected = True
+    s.role = "GOALIE"
+    assert _page(pages.page_behavior, s) != base
+    s.role = "STRIKER"
+    s.wlan = Wlan("wlan0", True, "10.0.0.2", "X", -50)
+    assert _page(pages.page_behavior, s) != base
+
+
+def test_status_page_ip_is_big_when_it_fits_and_smaller_when_not():
+    from pi_plus_display.widgets import BIG, W
+
+    short, long = "172.20.1.13", "255.255.255.255"
+    assert BIG.width(short) <= W < BIG.width(long)
+    s = _full_state()
+    for ip in (short, long, "-"):
+        s.wlan = Wlan("wlan0", True, ip, "X", -50)
+        assert render_status(s, HOME_PAGE).getbbox() is not None
+
+
+def test_longest_role_does_not_touch_the_gc_icon():
+    from pi_plus_display.widgets import BIG, W
+
+    longest = max(BIG.width(role) for role in ("UNDEFINED", "IDLING", "OTHER", "STRIKER", "SUPPORTER", "DEFENDER", "GOALIE"))
+    assert longest < W - 14
+
+
+def test_ip_comes_from_wlan_then_lan():
+    assert RobotState().ip == "-"
+    s = _full_state()
+    assert s.ip == "172.20.1.13"
+    s.wlan = Wlan("wlan0", False)
+    assert s.ip == "192.168.100.23"
+    s.lan = None
+    assert s.ip == "-"
+
+
+def test_wifi_level_from_signal_strength():
+    assert [wifi_level(v) for v in (None, -95, -81, -80, -71, -70, -61, -60, -30)] == [0, 0, 0, 1, 1, 2, 2, 3, 3]
+
+
+def test_network_page_shows_signal_name_and_connection_state():
+    base = _full_state()
+    shown = {}
+    for name, wlan in {
+        "strong": Wlan("wlan0", True, "1.2.3.4", "Net", -50),
+        "weak": Wlan("wlan0", True, "1.2.3.4", "Net", -85),
+        "other_name": Wlan("wlan0", True, "1.2.3.4", "Other", -50),
+        "disconnected": Wlan("wlan0", False),
+        "no_ssid": Wlan("wlan0", True, "1.2.3.4", None, None),
+        "none": None,
+    }.items():
+        base.wlan = wlan
+        shown[name] = _page(pages.page_network, base)
+    assert len(set(shown.values())) == len(shown)  # every case looks different
+    lan_down = _full_state()
+    lan_down.lan = Link("eth0", False)
+    assert _page(pages.page_network, lan_down) != _page(pages.page_network, _full_state())
+
+
+def test_long_network_names_are_shortened_to_fit():
+    from pi_plus_display.widgets import NORMAL, W
+
+    assert NORMAL.width(pages._fit(NORMAL, "A very long network name 5GHz", W - 18)) <= W - 18
+    assert pages._fit(NORMAL, "short", W - 18) == "short"
+    s = _full_state()
+    s.wlan = Wlan("wlan0", True, "1.2.3.4", "A very long network name 5GHz and more", -50)
+    assert render_status(s, STATUS_PAGES.index(pages.page_network)).getbbox() is not None
+
+
+def test_system_page_shows_gpu_values():
+    s = _full_state()
+    base = _page(pages.page_system, s)
+    s.gpu_percent, s.gpu_temp_c = 90, 80
+    assert _page(pages.page_system, s) != base
+    s.gpu_percent = s.gpu_temp_c = None  # unknown renders too
+    assert _page(pages.page_system, s) != base
+
+
+def test_system_page_no_longer_shows_battery_values():
+    s = _full_state()
+    base = _page(pages.page_system, s)
+    s.battery = Battery(20.0, 10, 9.9, 50.0)
+    s.battery.percent = _full_state().battery.percent  # the header shows the percentage, keep it equal
+    assert _page(pages.page_system, s) == base
+
+
+def test_battery_page_shows_history_and_stats():
+    s = _full_state()
+    base = _page(pages.page_battery, s)
+    s.battery_history = [50] * 10
+    assert _page(pages.page_battery, s) != base  # history changes the graph
+    s.battery_history = []
+    empty = _page(pages.page_battery, s)  # "NO DATA"
+    s.battery = Battery(20.0, 72, 9.9, 50.0)  # same percentage, other stats
+    assert _page(pages.page_battery, s) != empty
+
+
+def test_battery_graph_is_right_aligned_and_scaled_to_the_last_hour():
+    s = _full_state()
+    s.battery_history = [100]
+    one = render_status(s, STATUS_PAGES.index(pages.page_battery))
+    assert one.getpixel((127, 12)) == 1  # the newest value is at the right edge, 100 % at the top
+    s.battery_history = [0]
+    zero = render_status(s, STATUS_PAGES.index(pages.page_battery))
+    assert zero.getpixel((127, 12)) == 0 and zero.getpixel((127, 38)) == 1
+
+
+def test_teach_page_shows_mode_selection_cheering_and_the_lock():
+    s = _full_state()
+    s.gc_connected = False
+    seen = {}
+    for name, change in {
+        "base": {},
+        **{f"mode {mode.name}": {"teach_mode": mode} for mode in TeachMode if mode != TeachMode.OFF},
+        "cheer selected": {"teach_button": TeachButton.CHEER},
+        "cheering": {"teach_button": TeachButton.CHEER, "cheering": True},
+        "locked": {"gc_connected": True},
+        "locked, cheer selected": {"gc_connected": True, "teach_button": TeachButton.CHEER},
+    }.items():
+        state = _full_state()
+        state.gc_connected = False
+        for field, value in change.items():
+            setattr(state, field, value)
+        seen[name] = _page(pages.page_teach, state)
+    assert len(set(seen.values())) == len(seen)  # every state looks different
 
 
 # ------------------------------------------------------------- RobotState (derived values)
 
-
-def test_gc_connected_only_while_game_states_arrive():
+def test_gc_connected_follows_the_diagnostic_and_needs_fresh_diagnostics():
     clock = Clock()
     src = RobotState(clock=clock)
     src.update()
-    assert not src.gc_connected  # never received anything
-    src.game_state_received()
+    assert not src.gc_connected  # nothing received
+    src.set_game_controller("Connected")
     src.update()
     assert src.gc_connected
-    clock.t += 2.9
-    src.update()
-    assert src.gc_connected
-    clock.t += 0.2  # GC_TIMEOUT_S without a new message
+    src.set_game_controller("Lost connection to game controller for 7 sec")
     src.update()
     assert not src.gc_connected
-    src.game_state_received()
+    src.set_game_controller("")  # the entry is missing from the diagnostics
     src.update()
-    assert src.gc_connected  # comes back
-
-
-def test_motors_sorted_like_grid_with_torques():
-    clock = Clock()
-    src = RobotState(clock=clock)
-    src.set_servo_status({"l_calf_joint": (False, "NO RESPONSE"), "l_hip_pitch_joint": (True, "")})
-    src.set_joint_torques({"head_yaw_joint": 0.5, "r_hip_pitch_joint": -4.0, "l_hip_pitch_joint": 2.0})
+    assert not src.gc_connected
+    src.set_game_controller("Connected")
+    clock.t += 5  # no diagnostics any more
     src.update()
-    m = src.motors
-    assert [x.name for x in m] == ["l-hip-pitch", "l-calf", "r-hip-pitch", "head-yaw"]
-    assert [x.group for x in m] == ["left_leg", "left_leg", "right_leg", "head"]
-    assert [x.id for x in m] == [1, 2, 3, 4]
-    assert [x.ok for x in m] == [True, False, True, True]  # r_hip_pitch/head_yaw: not in the diagnostics, data fresh
-    assert m[1].error == "NO RESPONSE" and m[0].torque_nm == 2.0 and m[1].torque_nm is None
-    assert m[2].torque_nm == 4.0  # only the magnitude counts
-    clock.t += 1  # joint_states stale
-    src.update()
-    stale = src.motors
-    assert [x.ok for x in stale] == [True, False, False, False]
-    assert stale[2].error == "NO DATA" and all(x.torque_nm is None for x in stale)
+    assert not src.gc_connected
 
 
-def test_groups_and_helpers_for_the_pages():
+@pytest.fixture
+def hardware(monkeypatch):
+    from pi_plus_display import hardware_interfaces as hw
+
+    values = {"battery": Battery(23.4, 72, 3.2, 31.0)}
+    monkeypatch.setattr(hw, "ram_percent", lambda: 47.6)
+    monkeypatch.setattr(hw, "cpu_temperature", lambda: 70.4)
+    monkeypatch.setattr(hw, "gpu", lambda: Gpu(36, 55.4))
+    monkeypatch.setattr(hw, "network", lambda: (Link("eth0", True, "10.0.0.1"), Wlan("wlan0", True, "10.0.0.2", "Net", -60)))
+    monkeypatch.setattr(hw, "battery", lambda: values["battery"])
+    monkeypatch.setattr(hw.CpuMeter, "percent", lambda self: 12.5)
+    return values
+
+
+def test_poll_hardware_fills_the_state(hardware):
     src = RobotState(clock=Clock())
-    src.set_servo_status({"l_calf_joint": (False, "x"), "r_calf_joint": (True, "")})
-    src.set_joint_torques({"head_pitch_joint": 1.0, "l_elbow_joint": 2.0, "l_calf_joint": 9.0, "r_calf_joint": -12.0})
     src.update()
-    assert [m.name for m in src.motors_of("left_leg")] == ["l-calf"]
-    assert [m.name for m in src.motors_of("head", "arms")] == ["head-pitch", "l-elbow"]
-    assert [m.name for m in src.bad_motors] == ["l-calf"]
-    peak = src.peak_motor
-    assert peak is not None and peak.name == "r-calf" and peak.torque_nm == 12.0
-    assert RobotState().peak_motor is None and RobotState().bad_motors == []
+    assert (src.cpu_percent, src.ram_percent, src.cpu_temp_c) == (12, 48, 70)
+    assert (src.gpu_percent, src.gpu_temp_c) == (36, 55)
+    assert src.lan == Link("eth0", True, "10.0.0.1") and src.wlan is not None and src.wlan.ssid == "Net"
+    assert src.battery == Battery(23.4, 72, 3.2, 31.0)
 
 
-def test_leg_torque_history_keeps_peak_per_sample():
-    clock = Clock()
-    src = RobotState(clock=clock)
-    src.set_joint_torques({"l_calf_joint": 3.0, "head_yaw_joint": 99.0})  # head does not count
-    src.set_joint_torques({"l_calf_joint": -7.0})
-    src.set_joint_torques({"l_calf_joint": 2.0})
-    src.update()
-    assert src.leg_torque_history == [7.0]
-    src.update()  # same tenth of a second, no new value
-    clock.t += 0.2
-    src.update()  # nothing new measured
-    assert src.leg_torque_history == [7.0]
-    for _ in range(100):
-        clock.t += 0.2
-        src.set_joint_torques({"r_knee": 1.0, "r_thigh_joint": 1.0})
-        src.update()
-    assert len(src.leg_torque_history) == 60
-
-
-def test_hardware_polled_once_per_second():
+def test_hardware_polled_once_per_second(hardware):
     clock = Clock()
     src = RobotState(clock=clock)
     calls = []
@@ -128,40 +241,31 @@ def test_hardware_polled_once_per_second():
     assert len(calls) == 2
 
 
-def test_poll_hardware_fills_state(monkeypatch):
-    from pi_plus_display import hardware_interfaces as hw
-
-    src = RobotState()
-    monkeypatch.setattr(hw, "ram_percent", lambda: 47.6)
-    monkeypatch.setattr(hw, "cpu_temperature", lambda: 70.4)
-    monkeypatch.setattr(hw, "wifi_rssi", lambda: -60)
-    monkeypatch.setattr(hw, "battery", lambda: Battery(23.4, 72, 3.2, 31.0))
-    monkeypatch.setattr(src._hardware, "cpu_percent", lambda: 12.5)
-    monkeypatch.setattr(src._hardware, "net_ifaces", lambda: [NetIface("wlan0", True, "10.0.0.2")])
+def test_battery_history_samples_every_30_seconds(hardware):
+    clock = Clock()
+    src = RobotState(clock=clock)
     src.update()
-    s = src
-    assert (s.cpu_percent, s.ram_percent, s.cpu_temp_c, s.wifi_rssi) == (12, 48, 70, -60)
-    assert s.wlan_ip == "10.0.0.2"
-    assert s.battery == Battery(23.4, 72, 3.2, 31.0)
+    assert src.battery_history == [72]
+    for _ in range(10):  # 10 s later: nothing new
+        clock.t += 1.0
+        src.update()
+    assert src.battery_history == [72]
+    hardware["battery"] = Battery(23.0, 71, 3.2, 31.0)
+    clock.t += BATTERY_SAMPLE_S
+    src.update()
+    assert src.battery_history == [72, 71]
 
 
-def test_motors_page_shows_arms_row_and_failure_count():
-    s = _full_state()
-    s.motors = [Motor(i + 1, f"m{i}", _group_of(i)) for i in range(22)]
-    ok = render_status(s, 2)
-    s.motors[15] = Motor(16, "r-elbow", "arms", ok=False, error="FAULT")  # arms/head row
-    one = render_status(s, 2)
-    s.motors[3] = Motor(4, "l-calf", "left_leg", ok=False, error="NO RESPONSE")
-    two = render_status(s, 2)
-    assert len({ok.tobytes(), one.tobytes(), two.tobytes()}) == 3
-
-
-def test_motor_boxes_are_shaded_by_torque():
-    s = _full_state()
-    images = []
-    for torque in (None, 0.0, 5.0, 15.0, 40.0):
-        s.motors = [Motor(1, "l-hip-pitch", "left_leg", torque_nm=torque)]
-        images.append(render_status(s, 2).crop((9, 12, 27, 22)).tobytes())  # only the first box
-    assert images[0] == images[1]  # unknown looks like 0 Nm: empty
-    assert len({images[1], images[2], images[3]}) == 3  # more torque, more fill
-    assert images[4] == images[3]  # full from the scale upwards
+def test_battery_history_keeps_one_hour_and_skips_unknown_values(hardware):
+    clock = Clock()
+    src = RobotState(clock=clock)
+    hardware["battery"] = Battery()  # battery does not report a percentage
+    src.update()
+    assert src.battery_history == []
+    hardware["battery"] = Battery(23.0, 50, None, None)
+    for i in range(BATTERY_HISTORY + 30):
+        clock.t += BATTERY_SAMPLE_S
+        hardware["battery"] = Battery(23.0, i % 100, None, None)
+        src.update()
+    assert len(src.battery_history) == BATTERY_HISTORY
+    assert src.battery_history[-1] == (BATTERY_HISTORY + 29) % 100

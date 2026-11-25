@@ -13,15 +13,24 @@ def _stub(name):
     sys.modules[name] = mod
 
 
+_STRATEGY_ROLES = {
+    "ROLE_UNDEFINED": 0,
+    "ROLE_IDLING": 1,
+    "ROLE_OTHER": 2,
+    "ROLE_STRIKER": 3,
+    "ROLE_SUPPORTER": 4,
+    "ROLE_DEFENDER": 5,
+    "ROLE_GOALIE": 6,
+}  # as in bitbots_msgs/msg/Strategy.msg
+
 for top, subs in {
-    "rclpy": ["node", "parameter", "clock"],
-    "bitbots_msgs": ["msg"],
+    "rclpy": ["node", "parameter", "clock", "action"],
+    "bitbots_msgs": ["msg", "srv", "action"],
     "diagnostic_msgs": ["msg"],
-    "game_controller_hsl_interfaces": ["msg"],
-    "geometry_msgs": ["msg"],
-    "sensor_msgs": ["msg"],
 }.items():
     if importlib.util.find_spec(top) is None:
         _stub(top)
         for sub in subs:
             _stub(f"{top}.{sub}")
+        if top == "bitbots_msgs":  # the stub knows the role constants, the real package has them anyway
+            sys.modules["bitbots_msgs.msg"].Strategy = type("Strategy", (), _STRATEGY_ROLES)

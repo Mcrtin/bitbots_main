@@ -10,45 +10,31 @@
 # with an error message (FatalError). Other nodes still missing is normal, though: the display then shows
 # "no data" and waits.
 
-import math
 import os
 import sys
 import time
 from typing import Any, NamedTuple
 
 import rclpy
-from PIL import Image
+from bitbots_msgs.action import PlayAnimation
 from bitbots_msgs.msg import Strategy
+from bitbots_msgs.srv import SetTeachingMode
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus
-from game_controller_hsl_interfaces.msg import GameState
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from PIL import Image
+from rclpy.action import ActionClient
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
-from sensor_msgs.msg import JointState
 
-from bitbots_msgs.srv import SetTeachingMode
 from .board import Key, SerialPort, StatusBoardUart
-from .pages import STATUS_PAGES, render_alarm, render_status
-from .state import TEACH_MODES, Pose, RobotState, TeachMode
+from .pages import HOME_PAGE, STATUS_PAGES, page_teach, render_alarm, render_status
+from .state import RobotState, TeachButton, TeachMode
 
-ROLE_NAMES = {0: "?", 1: "PAUSE", 2: "OTHER", 3: "STRIKER", 4: "SUPPORT", 5: "DEFENDER", 6: "GOALIE"}
-ACTION_NAMES = {
-    0: "-",
-    1: "Positioning",
-    2: "Going to ball",
-    3: "Trying to score",
-    4: "Waiting",
-    5: "Kicking",
-    6: "Searching ball",
-    7: "Localizing",
-    8: "Passive",
-}
-# Messages from robot::motorDiagnostic (livelybot_serial) -> short text for the display
-MOTOR_MESSAGES = {"No CAN data": "NO RESPONSE"}
-POSE_TRAIL = 30
+# Role names from the message constants (Strategy.ROLE_STRIKER = 3 -> "STRIKER")
+ROLES = {getattr(Strategy, name): name.removeprefix("ROLE_") for name in dir(Strategy) if name.startswith("ROLE_")}
 LOW_BATTERY_PERCENT = 10  # alarm below this
+CHEER_ANIMATION = "cheering"  # animation name, see bitbots_body_behavior/config/animations.yaml
 ALARM_LINE_CHARS = 21  # characters per line in the alarm
-WARN, ERROR = 1, 2  # DiagnosticStatus.WARN / .ERROR; STALE = 3
+ERROR_LEVEL = 2  # DiagnosticStatus.ERROR; STALE = 3 is worse still, WARN = 1 is ignored
 
 
 # The node cannot run sensibly like this: print a message and exit (see main)
@@ -96,8 +82,9 @@ class DisplayNode(Node):
 
         self.state = RobotState()
 
-        self.page = 1  # page 1 (page_behavior); page_teach is to its left (index 0)
+        self.page = HOME_PAGE
         self._teach_client = self.create_client(SetTeachingMode, "teaching_mode")
+        self._animation_client = ActionClient(self, PlayAnimation, "animation")
 
         self.alarm: Alarm | None = None
         self.fatal_error: str | None = None  # reported by helper threads (demo window), main() prints it
@@ -124,10 +111,7 @@ class DisplayNode(Node):
         self.create_timer(1.0 / frame_rate, self._on_frame, clock=steady)
 
         self.create_subscription(DiagnosticArray, "diagnostics_agg", self.on_diagnostics, 1)
-        self.create_subscription(GameState, "gamestate", self.on_game_state, 1)
-        self.create_subscription(JointState, "joint_states", self.on_joint_states, 1)
         self.create_subscription(Strategy, "strategy", self.on_strategy, 1)
-        self.create_subscription(PoseWithCovarianceStamped, "pose_with_covariance", self.on_pose, 1)
 
     def destroy_node(self) -> None:
         self.uart.close()
@@ -152,15 +136,75 @@ class DisplayNode(Node):
     # key: "up", "down", "left", "right" or "center"; any key acknowledges the alarm
     def joystick(self, key: Key) -> None:
         self.alarm = None
-        on_teach = STATUS_PAGES[self.page] is page_teach
+        if STATUS_PAGES[self.page] is page_teach:
+            self._joystick_teach_page(key)
+        elif key in ("left", "right"):
+            self._flip_page(key)
+
+    def _flip_page(self, key: Key) -> None:
+        self.page = (self.page + (1 if key == "right" else -1)) % len(STATUS_PAGES)
+
+    # Down selects the cheer button and switches the teach mode off first, up selects the teach button again.
+    # Pressing needs the game controller to be disconnected; selecting is always possible. Leaving the page ends
+    # the teach mode and resets the selection.
+    def _joystick_teach_page(self, key: Key) -> None:
+        state = self.state
         match key:
             case "left" | "right":
-                if on_teach and self.state.teach_mode != TeachMode.OFF:
+                if state.teach_mode != TeachMode.OFF:
                     self._request_teach_mode(TeachMode.OFF)
-                self.page = (self.page + (1 if key == "right" else -1)) % len(STATUS_PAGES)
-            case "center" if on_teach:
-                next_mode = TeachMode.HOLD if self.state.teach_mode == TeachMode.TEACH else TeachMode.TEACH
-                self._request_teach_mode(next_mode)
+                state.teach_button = TeachButton.TEACH
+                self._flip_page(key)
+            case "down" if state.teach_button == TeachButton.TEACH:
+                state.teach_button = TeachButton.CHEER
+                if state.teach_mode != TeachMode.OFF:
+                    self._request_teach_mode(TeachMode.OFF)
+            case "up" if state.teach_button == TeachButton.CHEER:
+                state.teach_button = TeachButton.TEACH
+            case "center" if not state.gc_connected:
+                if state.teach_button == TeachButton.CHEER:
+                    self._play_cheering()
+                else:
+                    self._request_teach_mode(TeachMode.HOLD if state.teach_mode == TeachMode.TEACH else TeachMode.TEACH)
+
+    # Cheering is an animation of the animation server (action "animation"), not a topic or a message
+    def _play_cheering(self) -> None:
+        if self.state.cheering:
+            return
+        if not self._animation_client.server_is_ready():
+            self.raise_alarm("CHEER", "Animation server", "not ready", seconds=3)
+            return
+        goal = PlayAnimation.Goal()
+        goal.animation = CHEER_ANIMATION
+        goal.hcm = False  # a normal animation, not one of the humanoid control module
+        self.state.cheering = True
+        self._animation_client.send_goal_async(goal).add_done_callback(self._on_cheer_goal)
+
+    def _on_cheer_goal(self, future: Any) -> None:
+        try:
+            handle = future.result()
+        except Exception as e:
+            self._cheering_failed("Animation error", str(e))
+            return
+        if not handle.accepted:
+            self._cheering_failed("Cheer rejected", "by the server")
+            return
+        handle.get_result_async().add_done_callback(self._on_cheer_result)
+
+    def _on_cheer_result(self, future: Any) -> None:
+        try:
+            successful = future.result().result.successful
+        except Exception as e:
+            self._cheering_failed("Animation error", str(e))
+            return
+        if successful:
+            self.state.cheering = False
+        else:
+            self._cheering_failed("Cheering failed", "animation aborted")
+
+    def _cheering_failed(self, line1: str, line2: str) -> None:
+        self.state.cheering = False
+        self.raise_alarm("CHEER", line1, line2, seconds=4)
 
     def _request_teach_mode(self, mode: TeachMode) -> None:
         if not self._teach_client.service_is_ready():
@@ -180,7 +224,7 @@ class DisplayNode(Node):
         if resp is not None and resp.success:
             self.state.teach_mode = requested
         else:
-            # E.g. if POSE was chosen directly from NONE or the robot is not CONTROLLABLE
+            # E.g. if the robot is not in a state that allows the teaching mode
             self.raise_alarm("TEACH", "Switch rejected", f"-> {requested.name}", seconds=3)
 
     # Blinks until acknowledged or until the time has run out
@@ -200,34 +244,13 @@ class DisplayNode(Node):
         if self.alarm and now > self.alarm.end:
             self.alarm = None
         if self.alarm and int(now * 2) % 2 == 0:  # blinks at 1 Hz
-            return render_alarm(self.alarm.title, (self.alarm.line1, self.alarm.line2))
+            return render_alarm(self.alarm.title, self.alarm.line1, self.alarm.line2)
         return render_status(self.state, self.page)
 
     # ------------------------------------------------------------- Messages
 
     def on_strategy(self, msg: Strategy) -> None:
-        self.state.role = ROLE_NAMES.get(msg.role, "?")
-        self.state.action = ACTION_NAMES.get(msg.action, "-")
-
-    # The game controller receiver publishes gamestate only for valid packets; the content does not matter here
-    def on_game_state(self, msg: GameState) -> None:
-        self.state.game_state_received()
-
-    def on_joint_states(self, msg: JointState) -> None:
-        self.state.set_joint_torques(dict(zip(msg.name, msg.effort, strict=False)))
-
-    def on_pose(self, msg: PoseWithCovarianceStamped) -> None:
-        p = msg.pose.pose.position
-        yaw = quat_to_yaw(msg.pose.pose.orientation)
-        cov = msg.pose.covariance
-        # Rough confidence from position and angle uncertainty (1 = certain). Heuristic, adjust if needed;
-        # in simulation the x/y variances are 0, only the yaw variance is set
-        sigma = math.sqrt(max(0.0, cov[0]) + max(0.0, cov[7])) + math.sqrt(max(0.0, cov[35]))
-        s = self.state
-        s.pose = Pose(p.x, p.y, round(math.degrees(yaw)))
-        s.loc_percent = round(100 * math.exp(-sigma))
-        s.pose_trail.append((p.x, p.y))
-        del s.pose_trail[:-POSE_TRAIL]
+        self.state.role = ROLES.get(msg.role, "?")
 
     # Diagnostics from the aggregator (bitbots_diagnostic), topic diagnostics_agg: a DiagnosticArray with one
     # DiagnosticStatus per entry. Each has name (path like "/Robot/Servos/ l_calf_joint"), level
@@ -235,38 +258,26 @@ class DisplayNode(Node):
     def on_diagnostics(self, msg: DiagnosticArray) -> None:
         if not msg.status:
             return
-        servos = {st.name.split("/Servos/", 1)[1].strip(): _motor_status(st) for st in msg.status if "/Servos/" in st.name}
-        self.state.set_servo_status(servos)
+        self.state.set_game_controller(next((st.message for st in msg.status if st.name.endswith("/Game Controller")), ""))
         self._alarm_on_new_failures(msg.status)
 
     # Alarm as soon as an entry becomes ERROR or STALE. Only leaf entries without children, otherwise
     # all groups above would report the same thing. Whatever is already failed in the first message raises no alarm.
     def _alarm_on_new_failures(self, statuses: list[DiagnosticStatus]) -> None:
         groups = {st.name.rsplit("/", 1)[0] for st in statuses}
-        failed = {st.name: st for st in statuses if _level(st) > WARN and st.name not in groups}
+        failed = {st.name: st for st in statuses if _level(st) >= ERROR_LEVEL and st.name not in groups}
         if self._failed is not None:
             for name in sorted(failed.keys() - self._failed):
                 st = failed[name]
-                title = "ERROR" if _level(st) == ERROR else "STALE"
+                title = "ERROR" if _level(st) == ERROR_LEVEL else "STALE"
                 self.raise_alarm(title, name.rsplit("/", 1)[-1].strip(), st.message)
         self._failed = set(failed)
-
-
-# Yaw angle in radians from a quaternion
-def quat_to_yaw(q: Any) -> float:
-    return math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
 
 
 # In rclpy, DiagnosticStatus.level is a bytes object of length 1
 def _level(status: DiagnosticStatus) -> int:
     lv = status.level
     return lv[0] if isinstance(lv, bytes | bytearray) else int(lv)
-
-
-# (ok, error text); WARN (e.g. torque overload) counts as running
-def _motor_status(status: DiagnosticStatus) -> tuple[bool, str]:
-    ok = _level(status) <= WARN
-    return ok, "" if ok else MOTOR_MESSAGES.get(status.message, status.message.upper()[:11])
 
 
 def main(args: list[str] | None = None) -> None:

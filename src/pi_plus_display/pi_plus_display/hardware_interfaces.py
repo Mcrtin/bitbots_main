@@ -1,12 +1,11 @@
 # Values of the computer the display runs on, from /proc and /sys.
-# Nothing blocks: CPU load and network rates come from the difference to the previous call.
+# Nothing blocks: CPU load comes from the difference to the previous call.
 # Without /proc (e.g. on a Mac) the values stay None or empty.
 
+import ctypes
 import fcntl
 import socket
 import struct
-import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,14 +13,19 @@ SYS = Path("/sys")
 PROC = Path("/proc")
 
 
-# Network interface with data rate
+# Network interface
 @dataclass
-class NetIface:
+class Link:
     name: str
-    up: bool = True
-    ip: str | None = None  # None = no IPv4 address (e.g. can0)
-    rx_bps: float | None = None  # bytes per second; None = only one sample so far
-    tx_bps: float | None = None
+    up: bool = False
+    ip: str | None = None  # None = no IPv4 address
+
+
+# Wi-Fi interface: ssid is the connected network (None = not connected), rssi_dbm the signal strength
+@dataclass
+class Wlan(Link):
+    ssid: str | None = None
+    rssi_dbm: int | None = None
 
 
 # Battery from sysfs; None = the battery does not report the value
@@ -35,6 +39,13 @@ class Battery:
     @property
     def power_w(self) -> float | None:
         return None if self.voltage_v is None or self.current_a is None else self.voltage_v * self.current_a
+
+
+# Graphics processor; None = unknown
+@dataclass
+class Gpu:
+    percent: int | None = None
+    temp_c: float | None = None
 
 
 def _read_int(path: Path) -> int | None:
@@ -90,14 +101,34 @@ def cpu_temperature() -> float | None:
     return max(temps) if temps else None
 
 
-# Wi-Fi signal in dBm from /proc/net/wireless
-def wifi_rssi() -> int | None:
+# Wi-Fi signal of one interface in dBm from /proc/net/wireless
+def _wifi_rssi(name: str) -> int | None:
     try:
         for line in (PROC / "net/wireless").read_text().splitlines()[2:]:
-            return int(float(line.split()[3].rstrip(".")))
+            fields = line.split()
+            if fields[0] == f"{name}:":
+                return int(float(fields[3].rstrip(".")))
     except (OSError, ValueError, IndexError):
         pass
     return None
+
+
+SIOCGIWESSID = 0x8B1B  # wireless extensions: get the network name
+
+
+# Name of the Wi-Fi network an interface is connected to; None if not connected or the driver does not say.
+# Uses the wireless extensions ioctl, so neither iw nor NetworkManager is needed.
+def wifi_ssid(name: str) -> str | None:
+    buf = ctypes.create_string_buffer(33)  # IW_ESSID_MAX_SIZE + 1
+    # struct iwreq: interface name, then an iw_point (pointer to the buffer, length, flags), padded to 32 bytes
+    request = struct.pack("16sPHH4x", name.encode()[:15], ctypes.addressof(buf), 32, 0)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            response = fcntl.ioctl(sock.fileno(), SIOCGIWESSID, request)
+    except OSError:
+        return None
+    length = struct.unpack("16sPHH4x", response)[2]
+    return buf.raw[:length].decode(errors="replace") or None
 
 
 # First battery under /sys/class/power_supply; without a battery all values are None
@@ -135,53 +166,83 @@ def ipv4_addresses() -> dict[str, str]:
     return result
 
 
-class Hardware:
-    # clock: time source in seconds for the network rates
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
-        self._clock = clock
-        self._cpu: list[int] | None = None  # last counters from /proc/stat
-        self._net: dict[str, tuple[float, int, int]] = {}  # interface -> (time, rx_bytes, tx_bytes)
+# Hottest temperature of the sensors named like a GPU: AMD (amdgpu: edge, junction, mem), Jetson (gpu-thermal).
+# If there is an "edge" sensor, only the edge counts (it is the one tools like radeontop show).
+def gpu_temperature() -> float | None:
+    temps = [(name.lower(), t) for name, t in _temperature_sensors() if "gpu" in name.lower() and 0 < t < 150]
+    edge = [t for name, t in temps if "edge" in name]
+    return max(edge or [t for _, t in temps], default=None)
+
+
+# Load of an AMD GPU in percent (amdgpu driver), None without one
+def _amd_gpu_percent() -> int | None:
+    for chip in sorted((SYS / "class/hwmon").glob("hwmon*")):
+        if _read_text(chip / "name") == "amdgpu" and (percent := _read_int(chip / "device/gpu_busy_percent")) is not None:
+            return percent
+    return None
+
+
+# Names of Jetson GPUs in sysfs (Orin, Xavier, TX2)
+JETSON_GPUS = ("gpu", "ga10b", "gv11b", "gp10b")
+
+
+# Load of a Jetson GPU in percent: the load file of the GPU device holds tenths of a percent (0..1000)
+def _jetson_gpu_percent() -> int | None:
+    candidates = [*SYS.glob("devices/platform/*/load"), *SYS.glob("devices/platform/*/*/load"), SYS / "devices/gpu.0/load"]
+    for load in candidates:
+        if any(k in load.parent.name for k in JETSON_GPUS) and (value := _read_int(load)) is not None:
+            return round(value / 10)
+    return None
+
+
+def gpu() -> Gpu:
+    percent = _amd_gpu_percent()
+    if percent is None:
+        percent = _jetson_gpu_percent()
+    return Gpu(None if percent is None else max(0, min(100, percent)), gpu_temperature())
+
+
+def _first(links: list[Link]) -> Link | None:
+    return min(links, key=lambda link: (not link.up, link.name), default=None)
+
+
+# The wired and the Wi-Fi interface (the connected one if there are several, otherwise the first); None if there is none
+def network() -> tuple[Link | None, Wlan | None]:
+    try:
+        names = sorted(p.name for p in (SYS / "class/net").iterdir())
+    except OSError:
+        return None, None
+    ips = ipv4_addresses()
+    lans: list[Link] = []
+    wlans: list[Link] = []
+    for name in names:
+        base = SYS / "class/net" / name
+        # "unknown" is reported by interfaces without link detection that are running anyway
+        up = _read_text(base / "operstate") in ("up", "unknown")
+        if (base / "wireless").is_dir() or name.startswith("wl"):
+            wlans.append(Wlan(name, up, ips.get(name), wifi_ssid(name) if up else None, _wifi_rssi(name) if up else None))
+        elif name.startswith(("en", "eth")):
+            lans.append(Link(name, up, ips.get(name)))
+    wlan = _first(wlans)
+    assert wlan is None or isinstance(wlan, Wlan)
+    return _first(lans), wlan
+
+
+class CpuMeter:
+    def __init__(self) -> None:
+        self._last: list[int] | None = None  # last counters from /proc/stat
 
     # CPU load since the previous call in percent; None on the first call
-    def cpu_percent(self) -> float | None:
+    def percent(self) -> float | None:
         try:
             fields = (PROC / "stat").read_text().splitlines()[0].split()
             now = [int(v) for v in fields[1:9]]  # user nice system idle iowait irq softirq steal
         except (OSError, ValueError, IndexError):
             return None
-        prev, self._cpu = self._cpu, now
+        prev, self._last = self._last, now
         if prev is None or len(prev) != len(now):
             return None
         delta = [b - a for a, b in zip(prev, now, strict=True)]
         total = sum(delta)
         idle = delta[3] + delta[4]
         return 100 * (total - idle) / total if total > 0 else None
-
-    # Interfaces without lo and veth, active ones first
-    def net_ifaces(self) -> list[NetIface]:
-        try:
-            names = sorted(p.name for p in (SYS / "class/net").iterdir())
-        except OSError:
-            return []
-        ips = ipv4_addresses()
-        now = self._clock()
-        result = []
-        for name in names:
-            if name == "lo" or name.startswith("veth"):
-                continue
-            base = SYS / "class/net" / name
-            rx, tx = _read_int(base / "statistics/rx_bytes"), _read_int(base / "statistics/tx_bytes")
-            rx_bps = tx_bps = None
-            if rx is not None and tx is not None:
-                prev = self._net.get(name)
-                if prev and now > prev[0]:
-                    dt = now - prev[0]
-                    rx_bps, tx_bps = max(0.0, (rx - prev[1]) / dt), max(0.0, (tx - prev[2]) / dt)
-                self._net[name] = (now, rx, tx)
-            try:
-                # "unknown" is reported by interfaces without link detection that are running anyway
-                up = (base / "operstate").read_text().strip() in ("up", "unknown")
-            except OSError:
-                up = False
-            result.append(NetIface(name, up, ips.get(name), rx_bps, tx_bps))
-        return sorted(result, key=lambda n: (not n.up, n.name))

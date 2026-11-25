@@ -2,42 +2,31 @@
 # onto a 128x64 image in mode "1". Which pages appear in which order is defined in STATUS_PAGES.
 # Controlled with a 5-way joystick: left/right flips pages; any key acknowledges an alarm.
 
-import math
 from collections.abc import Callable
 
 from PIL import Image, ImageDraw
 
-from .state import Group, Motor, RobotState, TeachMode
+from .state import BATTERY_SAMPLE_S, RobotState, TeachButton, TeachMode
 from .widgets import (
     BIG,
     NORMAL,
     SMALL,
+    WIFI_ICON_W,
     H,
     W,
     Draw,
+    Font,
     bar,
+    check_icon,
+    cross_icon,
     header,
-    label_value,
     page_dots,
     text_center,
     text_right,
+    wifi_icon,
 )
 
 Page = Callable[[Draw, RobotState], None]
-
-# HSL KidSize field in metres (length x width), centre circle radius
-FIELD_L, FIELD_W, CIRCLE_R = 9.0, 6.0, 0.75
-# Torque overload limit in livelybot_serial (diagnostics.torque_overload_threshold)
-OVERLOAD_NM = 10.0
-LOAD_SCALE_NM = 15.0
-MAX_IFACES = 4  # interfaces on the network page
-GROUP_LABELS: dict[Group, str] = {"left_leg": "L LEG", "right_leg": "R LEG", "arms": "ARMS", "head": "HEAD"}
-
-TEACH_LABELS: dict[TeachMode, str] = {
-    TeachMode.OFF: "OFF",
-    TeachMode.TEACH: "TEACH",
-    TeachMode.HOLD: "HOLD",
-}
 
 
 # Battery voltage, or "--.-V" if no message has arrived yet
@@ -45,7 +34,7 @@ def volt(v: float | None) -> str:
     return "--.-V" if v is None else f"{v:.1f}V"
 
 
-# Number, or "--" if the value is still unknown; fmt e.g. "{:.1f} A"
+# Number, or "--" if the value is still unknown; fmt e.g. "{:.1f}"
 def _num(v: float | None, fmt: str = "{:.0f}") -> str:
     return "--" if v is None else fmt.format(v)
 
@@ -54,264 +43,151 @@ def _pct(v: float | None) -> str:
     return f"{_num(v)}%"
 
 
+# Text shortened so that it fits into max_width pixels
+def _fit(font: Font, text: str, max_width: int) -> str:
+    while len(text) > 1 and font.width(text) > max_width:
+        text = text[:-1]
+    return text
+
+
 # Dashed horizontal line
 def _dashed(draw: Draw, x0: int, x1: int, y: int, fill: int = 1, step: int = 3) -> None:
     for x in range(x0, x1 + 1, step):
         draw.point((x, y), fill=fill)
 
 
-# History as a filled area, newest value on the right; lo..hi is mapped to the height top..bottom
-def _area(draw: Draw, values: list[float], x0: int, x1: int, top: int, bottom: int, lo: float, hi: float) -> None:
-    span = max(hi - lo, 1e-9)
-    for i, v in enumerate(reversed(values)):
-        x = x1 - i
-        if x < x0:
-            break
-        y = bottom - round(max(0.0, min(1.0, (v - lo) / span)) * (bottom - top))
-        draw.line((x, y, x, bottom), fill=1)
+# Number of Wi-Fi arcs (0..3) for a signal strength in dBm
+def wifi_level(rssi_dbm: int | None) -> int:
+    if rssi_dbm is None:
+        return 0
+    return 3 if rssi_dbm >= -60 else 2 if rssi_dbm >= -70 else 1 if rssi_dbm >= -80 else 0
 
 
-# Bytes per second, short: 850, 12K, 1.2M
-def _rate(bps: float | None) -> str:
-    if bps is None:
-        return "--"
-    if bps < 1000:
-        return f"{bps:.0f}"
-    if bps < 10_000:
-        return f"{bps / 1000:.1f}K"
-    if bps < 1_000_000:
-        return f"{bps / 1000:.0f}K"
-    return f"{bps / 1_000_000:.1f}M"
+# ---------------------------------------------------------------- Pages
 
 
-# ---------------------------------------------------------------- Status pages
-
-
-# Page 1: role and current behaviour
-def page_behavior(draw: Draw, s: RobotState) -> None:
-    header(draw, "STATUS", s)
-    SMALL.draw(draw, (0, 17), "ROLE")
-    BIG.draw(draw, (26, 12), s.role)
-    label_value(draw, 30, "ACT.", s.action)
-    label_value(draw, 40, "GC", "connected" if s.gc_connected else "disconnected")
-    SMALL.draw(draw, (0, 51), "LOC.")
-    bar(draw, 26, 50, 70, 7, s.loc_percent)
-    text_right(draw, W - 1, 50, _pct(s.loc_percent))
-
-
-# Page 2: network. The Wi-Fi IP is already in the header; here signal strength and all interfaces
-def page_network(draw: Draw, s: RobotState) -> None:
-    header(draw, "NET", s)
-    label_value(draw, 12, "RSSI", f"{s.wifi_rssi} dBm" if s.wifi_rssi is not None else "disconnected")
-
-    if not s.net_ifaces:
-        NORMAL.draw(draw, (0, 24), "no interfaces")
-        return
-    for i, n in enumerate(s.net_ifaces[:MAX_IFACES]):
-        y = 20 + i * 8
-        SMALL.draw(draw, (1, y), n.name[:7])
-        if not n.up:
-            SMALL.draw(draw, (31, y), "OFF")
-            continue
-        SMALL.draw(draw, (31, y), n.ip or "-")
-        text_right(draw, W - 1, y, f"{_rate(n.rx_bps)} {_rate(n.tx_bps)}", SMALL)
-    SMALL.draw(draw, (1, 54), "IF  IPV4")
-    text_right(draw, W - 1, 54, "RX TX B/S", SMALL)
-
-
-# One motor box: ID inside the outline, filled from the bottom according to torque (LOAD_SCALE_NM = full);
-# the digits are inverted over the fill. Failed motors are crossed out
-def _motor_cell(draw: Draw, m: Motor, x: int, y: int, w: int, h: int = 10) -> None:
-    draw.rectangle((x, y, x + w - 1, y + h - 1), outline=1)
-    if not m.ok:
-        draw.line((x, y, x + w - 1, y + h - 1), fill=1)
-        draw.line((x, y + h - 1, x + w - 1, y), fill=1)
-        return
-    label = Image.new("1", (w, h))
-    text_center(ImageDraw.Draw(label), 3, str(m.id), SMALL, 1, 0, w)
-    level = 0 if m.torque_nm is None else round(min(1.0, m.torque_nm / LOAD_SCALE_NM) * (h - 2))
-    for py in range(1, h - 1):
-        for px in range(1, w - 1):
-            filled = py >= h - 1 - level
-            draw.point((x + px, y + py), fill=int(filled != bool(label.getpixel((px, py)))))
-
-
-def page_motors(draw: Draw, s: RobotState) -> None:
-    header(draw, "MOTORS", s)
-    legs: list[tuple[str, Group]] = [("L", "left_leg"), ("R", "right_leg")]
-    for row, (side, group) in enumerate(legs):
-        y = 12 + row * 12
-        SMALL.draw(draw, (0, y + 3), side)
-        for col, m in enumerate(s.motors_of(group)):
-            _motor_cell(draw, m, 9 + col * 20, y, 18)
-    for col, m in enumerate(s.motors_of("head", "arms")[:10]):
-        _motor_cell(draw, m, 4 + col * 12, 36, 10)
-    bad, peak = s.bad_motors, s.peak_motor
-    if bad:
-        NORMAL.draw(draw, (0, 50), f"{bad[0].id} {bad[0].name}")
-        text_right(draw, W - 1, 51, bad[0].error if len(bad) == 1 else f"+{len(bad) - 1} MORE", SMALL)
-    elif not s.motors:
-        NORMAL.draw(draw, (0, 50), "no motor data")
-    elif peak:
-        SMALL.draw(draw, (0, 51), "MAX")
-        NORMAL.draw(draw, (18, 50), f"{peak.torque_nm:.1f}Nm {peak.name}")
+# One button of the teach page: outlined, filled if selected; if locked a dashed outline (and a ">" if selected)
+def _button(draw: Draw, y: int, selected: bool, locked: bool, title: str, hint: str) -> None:
+    box = (0, y, W - 1, y + 21)
+    fill = 1
+    if locked:
+        for x in range(0, W, 3):
+            draw.point((x, y), fill=1)
+            draw.point((x, y + 21), fill=1)
+        for yy in range(y, y + 22, 3):
+            draw.point((0, yy), fill=1)
+            draw.point((W - 1, yy), fill=1)
+        title = f"> {title}" if selected else title
+    elif selected:
+        draw.rectangle(box, fill=1)
+        fill = 0
     else:
-        NORMAL.draw(draw, (0, 50), f"all {len(s.motors)} motors OK")
+        draw.rectangle(box, outline=1)
+    NORMAL.draw(draw, (4, y + 3), title, fill)
+    SMALL.draw(draw, (4, y + 14), "LOCKED: GC CONNECTED" if locked else hint, fill)
 
 
-# Page 4: computer load and battery
-def page_system(draw: Draw, s: RobotState) -> None:
-    header(draw, "SYSTEM", s)
-    SMALL.draw(draw, (0, 13), "CPU")
-    bar(draw, 18, 12, 66, 7, s.cpu_percent)
-    text_right(draw, W - 1, 12, f"{_pct(s.cpu_percent)} {_num(s.cpu_temp_c)}C")
-    SMALL.draw(draw, (0, 23), "RAM")
-    bar(draw, 18, 22, 66, 7, s.ram_percent)
-    text_right(draw, W - 1, 22, _pct(s.ram_percent))
-    b = s.battery
-    SMALL.draw(draw, (0, 33), "BAT")
-    bar(draw, 18, 32, 66, 7, b.percent)
-    text_right(draw, W - 1, 32, _pct(b.percent))
-    NORMAL.draw(draw, (0, 44), f"{volt(b.voltage_v)} {_num(b.current_a, '{:.1f}')}A {_num(b.power_w)}W {_num(b.temp_c)}C")
-
-# Page 0 (left of page 1): toggle teach mode with a button press
+# Teaching mode and cheering as two buttons (up/down selects, center presses); page left of STATUS.
+# While the game controller is connected neither button can be pressed, which the buttons show.
 def page_teach(draw: Draw, s: RobotState) -> None:
     header(draw, "TEACH", s)
-    text_center(draw, 12, "CURRENT MODE", SMALL)
-    text_center(draw, btn_y + 4, TEACH_LABELS[s.teach_mode], BIG)
-    next_label = "HOLD" if s.teach_mode == TeachMode.TEACH else "TEACH"
-    text_center(draw, 48, f"CLICK: {next_label}", NORMAL)
-
-# ---------------------------------------------------------------- Graph pages
-# For debugging: field map, load per joint, leg load
-
-
-# FIELD page: field map with position, heading and trail, numbers on the right
-def page_field(draw: Draw, s: RobotState) -> None:
-    header(draw, "FIELD", s)
-    ppm = 8  # pixels per metre
-    fw, fh = int(FIELD_L * ppm), int(FIELD_W * ppm)
-    x0, y0 = 3, 12
-    draw.rectangle((x0, y0, x0 + fw, y0 + fh), outline=1)
-    cx, cy = x0 + fw // 2, y0 + fh // 2
-    draw.line((cx, y0, cx, y0 + fh), fill=1)
-    r = int(CIRCLE_R * ppm)
-    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=1)
-    goal = int(2.6 * ppm) // 2
-    draw.line((x0 - 2, cy - goal, x0 - 2, cy + goal), fill=1)  # own goal on the left
-    draw.line(
-        (x0 + fw + 2, cy - goal, x0 + fw + 2, cy + goal), fill=1
-    )  # opponent goal on the right
-
-    def to_px(x: float, y: float) -> tuple[int, int]:
-        return round(cx + x * ppm), round(cy - y * ppm)
-
-    for x, y in s.pose_trail[:-1]:
-        draw.point(to_px(x, y), fill=1)
-    tx = x0 + fw + 5
-    if s.pose is None:
-        SMALL.draw(draw, (tx, 14), "NO")
-        SMALL.draw(draw, (tx, 21), "POSE")
-        return
-    x, y, theta = s.pose
-    px, py = to_px(x, y)
-    draw.ellipse((px - 2, py - 2, px + 2, py + 2), fill=1)
-    a = math.radians(theta)
-    draw.line(
-        (px, py, px + round(6 * math.cos(a)), py - round(6 * math.sin(a))), fill=1
+    locked = s.gc_connected
+    next_mode = TeachMode.HOLD if s.teach_mode == TeachMode.TEACH else TeachMode.TEACH
+    _button(
+        draw, 12, s.teach_button == TeachButton.TEACH, locked, f"TEACH MODE: {s.teach_mode.name}", f"CLICK: {next_mode.name}"
     )
-    SMALL.draw(draw, (tx, 13), "X")
-    text_right(draw, W - 1, 12, f"{x:+.1f}")
-    SMALL.draw(draw, (tx, 22), "Y")
-    text_right(draw, W - 1, 21, f"{y:+.1f}")
-    SMALL.draw(draw, (tx, 31), "YAW")
-    text_right(draw, W - 1, 30, f"{theta:+d}")
-    SMALL.draw(draw, (tx, 41), "LOC")
-    text_right(draw, W - 1, 40, _pct(s.loc_percent))
-    bar(draw, tx, 49, W - tx, 6, s.loc_percent)
-
-
-# LOAD page: torque of all motors as bars, overload limit dashed
-def page_load(draw: Draw, s: RobotState) -> None:
-    header(draw, "LOAD", s)
-    top, bottom = 12, 45
-    height = bottom - top
-    x = 1
-    groups: list[tuple[Group, int, int]] = []  # group, x left, x right
-    prev: Group | None = None
-    for m in s.motors:
-        g = m.group
-        if g != prev:
-            if prev is not None:
-                x += 3
-            groups.append((g, x, x))
-            prev = g
-        if not m.ok:
-            draw.rectangle((x, top, x + 3, bottom), outline=1)
-            draw.line((x, top, x + 3, bottom), fill=1)
-        elif m.torque_nm is not None:
-            h = round(min(1.0, m.torque_nm / LOAD_SCALE_NM) * height)
-            draw.rectangle((x, bottom - h, x + 3, bottom), fill=1)
-        draw.point((x + 1, bottom + 1), fill=1)
-        groups[-1] = (g, groups[-1][1], x + 3)
-        x += 5
-    if s.motors:
-        _dashed(draw, 0, x - 2, bottom - round(OVERLOAD_NM / LOAD_SCALE_NM * height))
-    for g, gx0, gx1 in groups:
-        label = GROUP_LABELS[g]
-        label_w = SMALL.width(label)
-        if label_w <= gx1 - gx0 + 4:
-            SMALL.draw(draw, ((gx0 + gx1 - label_w) // 2, 48), label)
-    peak = s.peak_motor
-    if not s.motors:
-        SMALL.draw(draw, (1, 54), "NO MOTOR DATA")
-    elif peak:
-        SMALL.draw(draw, (1, 54), f"MAX {peak.torque_nm:.1f} NM {peak.name}")
-
-
-# LOAD HISTORY page: highest leg load of the last 6 s as a line, with overload limit
-def page_load_history(draw: Draw, s: RobotState) -> None:
-    header(draw, "LEG LOAD", s)
-    x0, x1, top, bottom = 14, W - 1, 12, 50
-    height = bottom - top
-    SMALL.draw(draw, (0, top), f"{LOAD_SCALE_NM:.0f}")
-    SMALL.draw(
+    _button(
         draw,
-        (0, bottom - round(OVERLOAD_NM / LOAD_SCALE_NM * height) - 2),
-        f"{OVERLOAD_NM:.0f}",
+        36,
+        s.teach_button == TeachButton.CHEER,
+        locked,
+        "CHEERING..." if s.cheering else "CHEER",
+        "PLAYING ANIMATION" if s.cheering else "CLICK: CHEER",
     )
-    SMALL.draw(draw, (4, bottom - 4), "0")
+
+
+# Role, game controller connection and the IP address, all big; the home page in the middle
+def page_behavior(draw: Draw, s: RobotState) -> None:
+    header(draw, "STATUS", s)
+    BIG.draw(draw, (0, 12), s.role)
+    (check_icon if s.gc_connected else cross_icon)(draw, W - 14, 13, 12)  # right of the longest role (DEFENDER)
+    # Long addresses (more than 12 characters) do not fit in the big font
+    if BIG.width(s.ip) <= W:
+        BIG.draw(draw, (0, 40), s.ip)
+    else:
+        NORMAL.draw(draw, (0, 44), s.ip)
+
+
+# Network: the wired connection and the Wi-Fi with its network name and signal strength
+def page_network(draw: Draw, s: RobotState) -> None:
+    header(draw, "NET", s)
+    lan = s.lan
+    NORMAL.draw(draw, (0, 15), "LAN")
+    NORMAL.draw(draw, (30, 15), "-" if lan is None else (lan.ip or "no IP") if lan.up else "no cable")
+
+    wlan = s.wlan
+    connected = wlan is not None and wlan.up and wlan.ssid is not None
+    wifi_icon(draw, 0, 31, wifi_level(wlan.rssi_dbm if wlan and connected else None))
+    x = WIFI_ICON_W + 5
+    if wlan is None:
+        NORMAL.draw(draw, (x, 32), "no Wi-Fi")
+    elif not connected:
+        NORMAL.draw(draw, (x, 32), "not connected")
+    else:
+        NORMAL.draw(draw, (x, 32), _fit(NORMAL, wlan.ssid or "", W - x))
+        NORMAL.draw(draw, (x, 44), wlan.ip or "no IP")
+
+
+# Computer load: CPU, RAM and GPU
+def page_system(draw: Draw, s: RobotState) -> None:
+    header(draw, "SYSTEM", s)
+    rows = [
+        ("CPU", s.cpu_percent, f"{_pct(s.cpu_percent)} {_num(s.cpu_temp_c)}C"),
+        ("RAM", s.ram_percent, _pct(s.ram_percent)),
+        ("GPU", s.gpu_percent, f"{_pct(s.gpu_percent)} {_num(s.gpu_temp_c)}C"),
+    ]
+    for i, (label, percent, text) in enumerate(rows):
+        y = 14 + i * 15
+        SMALL.draw(draw, (0, y + 2), label)
+        bar(draw, 18, y, 62, 9, percent)
+        text_right(draw, W - 1, y + 1, text)
+
+
+# Battery: percentage of the last hour as a graph, below it voltage, current, power and temperature
+def page_battery(draw: Draw, s: RobotState) -> None:
+    header(draw, "BATTERY", s)
+    x0, x1, top, bottom = 18, W - 1, 12, 38
+    height = bottom - top
+    SMALL.draw(draw, (0, top), "100")
+    SMALL.draw(draw, (0, (top + bottom) // 2 - 2), "50")
+    SMALL.draw(draw, (6, bottom - 4), "0")
     draw.line((x0 - 2, top, x0 - 2, bottom), fill=1)
     draw.line((x0 - 2, bottom, x1, bottom), fill=1)
-    _dashed(draw, x0, x1, bottom - round(OVERLOAD_NM / LOAD_SCALE_NM * height))
-    hist = s.leg_torque_history
-    step = (x1 - x0) / 59  # 60 values = 6 s
-    pts = []
-    for i, v in enumerate(hist):
-        x = x1 - round((len(hist) - 1 - i) * step)
-        y = bottom - round(min(1.0, v / LOAD_SCALE_NM) * height)
-        pts.append((x, y))
+    _dashed(draw, x0, x1, (top + bottom) // 2)
+    hist = s.battery_history
+    step = (x1 - x0) / (60 * 60 / BATTERY_SAMPLE_S - 1)
+    pts = [(x1 - round((len(hist) - 1 - i) * step), bottom - round(min(100, v) / 100 * height)) for i, v in enumerate(hist)]
     if len(pts) > 1:
         draw.line(pts, fill=1)
     elif pts:
         draw.point(pts[0], fill=1)
-    SMALL.draw(draw, (x0, 54), "-6 S")
-    if hist:
-        text_right(draw, W - 1, 53, f"{hist[-1]:.1f} NM", SMALL)
     else:
-        text_right(draw, W - 1, 53, "NO DATA", SMALL)
+        text_center(draw, 22, "NO DATA", SMALL, x0=x0)
+    SMALL.draw(draw, (x0, 41), "-1H")
+    text_right(draw, x1, 41, "NOW", SMALL)
+    b = s.battery
+    NORMAL.draw(draw, (0, 50), f"{volt(b.voltage_v)} {_num(b.current_a, '{:.1f}')}A {_num(b.power_w)}W {_num(b.temp_c)}C")
 
 
+# Left to right: two pages left of STATUS, then STATUS in the middle, two pages right of it
 STATUS_PAGES: list[Page] = [
+    page_network,
     page_teach,
     page_behavior,
-    page_network,
-    page_motors,
     page_system,
-    page_field,
-    page_load,
-    page_load_history,
+    page_battery,
 ]
+HOME_PAGE = STATUS_PAGES.index(page_behavior)
 
 
 # Renders status page index including the page dots
@@ -323,14 +199,13 @@ def render_status(state: RobotState, index: int) -> Image.Image:
     return img
 
 
-
 # Alarm: whole screen inverted so it stands out from a distance.
 # In operation, let it blink alternating with the normal view every second.
-def render_alarm(title: str = "ERROR", lines: tuple[str, ...] = ("Motor 4  L-knee", "no response")) -> Image.Image:
+def render_alarm(title: str, line1: str, line2: str) -> Image.Image:
     img = Image.new("1", (W, H), 1)
     d = ImageDraw.Draw(img)
     d.rectangle((2, 2, W - 3, H - 3), outline=0)
     text_center(d, 6, title, BIG, fill=0)
-    for i, line in enumerate(lines[:2]):
-        text_center(d, 25 + i * 10, line, NORMAL, fill=0)
+    text_center(d, 25, line1, NORMAL, fill=0)
+    text_center(d, 35, line2, NORMAL, fill=0)
     return img
