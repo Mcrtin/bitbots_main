@@ -28,19 +28,6 @@ class Wlan(Link):
     rssi_dbm: int | None = None
 
 
-# Battery from sysfs; None = the battery does not report the value
-@dataclass
-class Battery:
-    voltage_v: float | None = None
-    percent: int | None = None
-    current_a: float | None = None  # magnitude, direction does not matter
-    temp_c: float | None = None
-
-    @property
-    def power_w(self) -> float | None:
-        return None if self.voltage_v is None or self.current_a is None else self.voltage_v * self.current_a
-
-
 # Graphics processor; None = unknown
 @dataclass
 class Gpu:
@@ -129,24 +116,6 @@ def wifi_ssid(name: str) -> str | None:
         return None
     length = struct.unpack("16sPHH4x", response)[2]
     return buf.raw[:length].decode(errors="replace") or None
-
-
-# First battery under /sys/class/power_supply; without a battery all values are None
-def battery() -> Battery:
-    for supply in sorted((SYS / "class/power_supply").glob("*")):
-        try:
-            if (supply / "type").read_text().strip() != "Battery":
-                continue
-        except OSError:
-            continue
-        volt, amp, temp = (_read_int(supply / n) for n in ("voltage_now", "current_now", "temp"))
-        return Battery(
-            voltage_v=None if volt is None else volt / 1e6,  # sysfs: microvolts
-            percent=_read_int(supply / "capacity"),
-            current_a=None if amp is None else abs(amp) / 1e6,  # microamperes
-            temp_c=None if temp is None else temp / 10,  # tenths of a degree
-        )
-    return Battery()
 
 
 # IPv4 address per interface, if any

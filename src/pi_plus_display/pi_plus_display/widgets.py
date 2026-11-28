@@ -83,23 +83,13 @@ def text_right(draw: Draw, x_right: int, y: int, text: str, font: Font = NORMAL,
     font.draw(draw, (x_right - font.width(text) + 1, y), text, fill)
 
 
-# Upright battery icon, 5x8 px; the fill level has 5 steps
-def battery_icon(draw: Draw, x: int, y: int, percent: int | None) -> None:
-    draw.line((x + 1, y, x + 3, y), fill=1)  # terminal
-    draw.rectangle((x, y + 1, x + 4, y + 7), outline=1)
-    level = 0 if percent is None else round(min(percent, 100) * 5 / 100)
-    if level:
-        draw.rectangle((x + 1, y + 7 - level, x + 3, y + 6), fill=1)
-
-
-# Header: IP address + page title on the left, percent + battery on the right.
+# Header: page title on the left, battery voltage on the right.
 # Deliberately not inverted: large, permanently lit areas burn in
 # faster on an OLED.
 def header(draw: Draw, title: str, state: RobotState) -> None:
     NORMAL.draw(draw, (0, 0), title)
-    percent = state.battery.percent
-    battery_icon(draw, W - 5, 0, percent)
-    text_right(draw, W - 8, 0, "--" if percent is None else str(min(percent, 99)))  # two digits
+    voltage = state.battery.voltage_v
+    text_right(draw, W - 1, 0, "--" if voltage is None else f"{voltage:.1f}V")
     draw.line((0, HEADER_H, W - 1, HEADER_H), fill=1)
 
 

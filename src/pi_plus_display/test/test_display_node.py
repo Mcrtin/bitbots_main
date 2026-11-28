@@ -17,6 +17,7 @@ def node():
     n = object.__new__(display.DisplayNode)  # without the rclpy constructor
     n.state = RobotState()
     n.page, n.alarm, n._failed, n._battery_low = HOME_PAGE, None, None, False
+    n._low_since, n._last_bms_error = None, 0
     return n
 
 
@@ -113,15 +114,20 @@ def test_alarm_again_after_recovery(node):
 
 
 def test_joystick_pages_wrap_and_clear_alarm(node):
-    node.page = 0
+    node.page = len(STATUS_PAGES) - 1  # the last page
     node.raise_alarm("X", "a", "b")
-    node.joystick("left")
-    assert node.page == len(STATUS_PAGES) - 1 and node.alarm is None
     node.joystick("right")
-    assert node.page == 0
+    assert node.page == 0 and node.alarm is None  # wraps to the first page, which is the teach page
+    node.page = 1
     node.joystick("center")  # no effect outside the teach page
     node.joystick("up")
-    assert node.page == 0
+    assert node.page == 1
+
+
+def test_left_from_the_first_page_wraps_to_the_last(teach):
+    assert teach.page == 0 and STATUS_PAGES[0] is page_teach
+    teach.joystick("left")
+    assert teach.page == len(STATUS_PAGES) - 1
 
 
 def test_node_starts_on_the_status_page():
@@ -182,34 +188,90 @@ def test_uart_errors_are_fatal(node):
             node._on_frame()
 
 
-# ------------------------------------------------------------- Low battery alarm
+# ------------------------------------------------------------- Battery (topics of power_node)
 
 
-def test_low_battery_alarm_once_and_again_after_recovery(node):
-    node.state.battery.percent = None
+def test_battery_callbacks_fill_the_state(node):
+    node.on_battery_voltage(NS(data=24.3))
+    node.on_battery_current(NS(data=-3.1))
+    node.on_battery_temperature(NS(data=33.5))
+    node.on_bms_error(NS(data=0))
+    node.state.update()
+    b = node.state.battery
+    assert (b.voltage_v, b.current_a, b.temp_c, b.bms_error) == (pytest.approx(24.3), pytest.approx(3.1), 33.5, 0)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(display.time, "monotonic", lambda: now[0])
+    return now
+
+
+def test_low_battery_alarm_after_the_debounce_once_and_again_after_recovery(node, clock):
+    node.state.battery.voltage_v = None
     node._alarm_on_low_battery()
-    assert node.alarm is None  # unknown is no alarm
-    node.state.battery.percent = 11
+    assert node.alarm is None  # unknown is not an alarm
+    node.state.battery.voltage_v = 18.5
     node._alarm_on_low_battery()
-    assert node.alarm is None
-    node.state.battery.percent = 9
+    assert node.alarm is None  # above the threshold
+    node.state.battery.voltage_v = 17.8
     node._alarm_on_low_battery()
-    assert node.alarm[:3] == ("BATTERY", "9 %", "please charge")
+    clock[0] += display.LOW_BATTERY_DEBOUNCE_S - 0.1
+    node._alarm_on_low_battery()
+    assert node.alarm is None  # a short dip, like the HCM it waits
+    clock[0] += 0.2
+    node._alarm_on_low_battery()
+    assert node.alarm[:3] == ("BATTERY", "17.8 V", "please power off")
     node.joystick("center")
-    node.state.battery.percent = 8
+    clock[0] += 10
+    node.state.battery.voltage_v = 17.5
     node._alarm_on_low_battery()
     assert node.alarm is None  # stays low: only once
-    node.state.battery.percent = 30
+    node.state.battery.voltage_v = 23.0  # recovered
     node._alarm_on_low_battery()
-    node.state.battery.percent = 5
+    node.state.battery.voltage_v = 17.0
+    node._alarm_on_low_battery()
+    clock[0] += display.LOW_BATTERY_DEBOUNCE_S
     node._alarm_on_low_battery()
     assert node.alarm is not None
 
 
-def test_low_battery_at_startup_alarms(node):
-    node.state.battery.percent = 4
+def test_a_dip_that_recovers_within_the_debounce_never_alarms(node, clock):
+    node.state.battery.voltage_v = 17.5
     node._alarm_on_low_battery()
-    assert node.alarm[:2] == ("BATTERY", "4 %")
+    clock[0] += display.LOW_BATTERY_DEBOUNCE_S - 1
+    node.state.battery.voltage_v = 19.0
+    node._alarm_on_low_battery()
+    clock[0] += 2
+    node.state.battery.voltage_v = 17.5  # low again: the timer starts over
+    node._alarm_on_low_battery()
+    clock[0] += display.LOW_BATTERY_DEBOUNCE_S - 1
+    node._alarm_on_low_battery()
+    assert node.alarm is None
+
+
+def test_bms_error_raises_an_alarm_when_it_appears_or_changes(node):
+    node.state.battery.bms_error = None
+    node._alarm_on_bms_error()
+    node.state.battery.bms_error = 0
+    node._alarm_on_bms_error()
+    assert node.alarm is None
+    node.state.battery.bms_error = 4
+    node._alarm_on_bms_error()
+    assert node.alarm[:3] == ("BATTERY", "BMS error 4", "check the battery")
+    node.joystick("center")
+    node._alarm_on_bms_error()
+    assert node.alarm is None  # same code: once
+    node.state.battery.bms_error = 8
+    node._alarm_on_bms_error()
+    assert node.alarm[1] == "BMS error 8"
+    node.state.battery.bms_error = 0  # cleared, and the same error would alarm again
+    node._alarm_on_bms_error()
+    node.joystick("center")
+    node.state.battery.bms_error = 8
+    node._alarm_on_bms_error()
+    assert node.alarm is not None
 
 
 # ------------------------------------------------------------- Node and protocol together
@@ -413,7 +475,7 @@ def test_leaving_the_teach_page_switches_the_mode_off(teach):
     teach.state.teach_mode = TeachMode.TEACH
     teach.joystick("right")
     assert teach._teach_client.requests == [TeachMode.OFF]
-    assert STATUS_PAGES[teach.page].__name__ == "page_behavior"
+    assert STATUS_PAGES[teach.page].__name__ == "page_network"  # the page right of the teach page
     teach._teach_client.futures[-1].finish(NS(success=True))
     assert teach.state.teach_mode == TeachMode.OFF
 
@@ -505,6 +567,6 @@ def test_leaving_the_teach_page_resets_the_selection(teach):
     teach.joystick("down")
     teach.joystick("right")
     assert teach.state.teach_button == TeachButton.TEACH
-    assert STATUS_PAGES[teach.page].__name__ == "page_behavior"
+    assert STATUS_PAGES[teach.page].__name__ == "page_network"
     teach.joystick("down")  # up and down mean nothing on other pages
-    assert teach.state.teach_button == TeachButton.TEACH and teach.page == HOME_PAGE
+    assert teach.state.teach_button == TeachButton.TEACH and STATUS_PAGES[teach.page].__name__ == "page_network"

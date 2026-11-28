@@ -27,6 +27,7 @@ for top, subs in {
     "rclpy": ["node", "parameter", "clock", "action"],
     "bitbots_msgs": ["msg", "srv", "action"],
     "diagnostic_msgs": ["msg"],
+    "std_msgs": ["msg"],
 }.items():
     if importlib.util.find_spec(top) is None:
         _stub(top)

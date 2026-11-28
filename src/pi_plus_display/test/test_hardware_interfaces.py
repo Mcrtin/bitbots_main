@@ -221,19 +221,3 @@ def test_ipv4_addresses_parses_ioctl():
         patch.object(hw.fcntl, "ioctl", return_value=bytes(response)),
     ):
         assert hw.ipv4_addresses() == {"eth0": "192.168.1.10"}
-
-
-def test_battery_from_power_supply(tmp_path):
-    ps = tmp_path / "sys/class/power_supply"
-    _write(ps / "AC/type", "Mains")
-    for name, value in (("type", "Battery"), ("voltage_now", "23400000"), ("current_now", "-3200000"), ("temp", "315"), ("capacity", "72")):
-        _write(ps / "BAT0" / name, value)
-    with patch.object(hw, "SYS", tmp_path / "sys"):
-        assert hw.battery() == hw.Battery(23.4, 72, 3.2, 31.5)
-        assert hw.battery().power_w == 23.4 * 3.2
-
-
-def test_battery_missing(tmp_path):
-    with patch.object(hw, "SYS", tmp_path / "sys"):
-        assert hw.battery() == hw.Battery()
-        assert hw.battery().power_w is None

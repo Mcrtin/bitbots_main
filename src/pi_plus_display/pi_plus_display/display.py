@@ -24,14 +24,15 @@ from PIL import Image
 from rclpy.action import ActionClient
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
+from std_msgs.msg import Float32, Int8
 
 from .board import Key, SerialPort, StatusBoardUart
 from .pages import HOME_PAGE, STATUS_PAGES, page_teach, render_alarm, render_status
-from .state import RobotState, TeachButton, TeachMode
+from .state import LOW_BATTERY_VOLTAGE, RobotState, TeachButton, TeachMode
 
 # Role names from the message constants (Strategy.ROLE_STRIKER = 3 -> "STRIKER")
 ROLES = {getattr(Strategy, name): name.removeprefix("ROLE_") for name in dir(Strategy) if name.startswith("ROLE_")}
-LOW_BATTERY_PERCENT = 10  # alarm below this
+LOW_BATTERY_DEBOUNCE_S = 5.0  # the voltage has to stay low this long (as battery.debounce_time of the HCM)
 CHEER_ANIMATION = "cheering"  # animation name, see bitbots_body_behavior/config/animations.yaml
 ALARM_LINE_CHARS = 21  # characters per line in the alarm
 ERROR_LEVEL = 2  # DiagnosticStatus.ERROR; STALE = 3 is worse still, WARN = 1 is ignored
@@ -90,6 +91,8 @@ class DisplayNode(Node):
         self.fatal_error: str | None = None  # reported by helper threads (demo window), main() prints it
         self._failed: set[str] | None = None  # failed diagnostics; None = no message received yet
         self._battery_low = False
+        self._low_since: float | None = None  # when the voltage dropped below the threshold
+        self._last_bms_error = 0
 
         ser: SerialPort
         if demo:
@@ -112,6 +115,11 @@ class DisplayNode(Node):
 
         self.create_subscription(DiagnosticArray, "diagnostics_agg", self.on_diagnostics, 1)
         self.create_subscription(Strategy, "strategy", self.on_strategy, 1)
+        # Published by power_node (livelybot_power) from the BMS frames on can0; there is no percentage
+        self.create_subscription(Float32, "battery_voltage", self.on_battery_voltage, 1)
+        self.create_subscription(Float32, "battery_current", self.on_battery_current, 1)
+        self.create_subscription(Float32, "battery_temperature", self.on_battery_temperature, 1)
+        self.create_subscription(Int8, "bms_error", self.on_bms_error, 1)
 
     def destroy_node(self) -> None:
         self.uart.close()
@@ -128,6 +136,7 @@ class DisplayNode(Node):
             self.joystick(key)
         self.state.update()
         self._alarm_on_low_battery()
+        self._alarm_on_bms_error()
         try:
             self.uart.send_image(self.render())
         except OSError as e:
@@ -231,13 +240,26 @@ class DisplayNode(Node):
     def raise_alarm(self, title: str, line1: str, line2: str, seconds: float = 30) -> None:
         self.alarm = Alarm(title, line1[:ALARM_LINE_CHARS], line2[:ALARM_LINE_CHARS], time.monotonic() + seconds)
 
-    # Alarm as soon as the battery drops below the threshold (also at startup); again only after recovery
+    # Alarm when the voltage has been below LOW_BATTERY_VOLTAGE for LOW_BATTERY_DEBOUNCE_S (like the HCM); again only
+    # after the voltage has recovered. Unknown voltage (no BMS message) is not an alarm.
     def _alarm_on_low_battery(self) -> None:
-        percent = self.state.battery.percent
-        low = percent is not None and percent < LOW_BATTERY_PERCENT
-        if low and not self._battery_low:
-            self.raise_alarm("BATTERY", f"{percent} %", "please charge", seconds=300)
-        self._battery_low = low
+        voltage = self.state.battery.voltage_v
+        if voltage is None or voltage >= LOW_BATTERY_VOLTAGE:
+            self._low_since, self._battery_low = None, False
+            return
+        now = time.monotonic()
+        if self._low_since is None:
+            self._low_since = now
+        if not self._battery_low and now - self._low_since >= LOW_BATTERY_DEBOUNCE_S:
+            self._battery_low = True
+            self.raise_alarm("BATTERY", f"{voltage:.1f} V", "please power off", seconds=300)
+
+    # Alarm when the BMS reports an error code (also when the code changes to another one)
+    def _alarm_on_bms_error(self) -> None:
+        code = self.state.battery.bms_error or 0
+        if code and code != self._last_bms_error:
+            self.raise_alarm("BATTERY", f"BMS error {code}", "check the battery", seconds=60)
+        self._last_bms_error = code
 
     def render(self) -> Image.Image:
         now = time.monotonic()
@@ -251,6 +273,18 @@ class DisplayNode(Node):
 
     def on_strategy(self, msg: Strategy) -> None:
         self.state.role = ROLES.get(msg.role, "?")
+
+    def on_battery_voltage(self, msg: Float32) -> None:
+        self.state.set_battery_voltage(float(msg.data))
+
+    def on_battery_current(self, msg: Float32) -> None:
+        self.state.set_battery_current(float(msg.data))
+
+    def on_battery_temperature(self, msg: Float32) -> None:
+        self.state.set_battery_temperature(float(msg.data))
+
+    def on_bms_error(self, msg: Int8) -> None:
+        self.state.set_bms_error(int(msg.data))
 
     # Diagnostics from the aggregator (bitbots_diagnostic), topic diagnostics_agg: a DiagnosticArray with one
     # DiagnosticStatus per entry. Each has name (path like "/Robot/Servos/ l_calf_joint"), level

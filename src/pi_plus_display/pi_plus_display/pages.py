@@ -2,11 +2,18 @@
 # onto a 128x64 image in mode "1". Which pages appear in which order is defined in STATUS_PAGES.
 # Controlled with a 5-way joystick: left/right flips pages; any key acknowledges an alarm.
 
+import math
 from collections.abc import Callable
 
 from PIL import Image, ImageDraw
 
-from .state import BATTERY_SAMPLE_S, RobotState, TeachButton, TeachMode
+from .state import (
+    BATTERY_SAMPLE_S,
+    LOW_BATTERY_VOLTAGE,
+    RobotState,
+    TeachButton,
+    TeachMode,
+)
 from .widgets import (
     BIG,
     NORMAL,
@@ -60,7 +67,9 @@ def _dashed(draw: Draw, x0: int, x1: int, y: int, fill: int = 1, step: int = 3) 
 def wifi_level(rssi_dbm: int | None) -> int:
     if rssi_dbm is None:
         return 0
-    return 3 if rssi_dbm >= -60 else 2 if rssi_dbm >= -70 else 1 if rssi_dbm >= -80 else 0
+    return (
+        3 if rssi_dbm >= -60 else 2 if rssi_dbm >= -70 else 1 if rssi_dbm >= -80 else 0
+    )
 
 
 # ---------------------------------------------------------------- Pages
@@ -91,9 +100,12 @@ def _button(draw: Draw, y: int, selected: bool, locked: bool, title: str) -> Non
 def page_teach(draw: Draw, s: RobotState) -> None:
     header(draw, "ACTION", s)
     locked = s.gc_connected
-    next_mode = TeachMode.HOLD if s.teach_mode == TeachMode.TEACH else TeachMode.TEACH
     _button(
-        draw, 12, s.teach_button == TeachButton.TEACH, locked, f"TEACH: {s.teach_mode.name}"
+        draw,
+        12,
+        s.teach_button == TeachButton.TEACH,
+        locked,
+        f"TEACH: {s.teach_mode.name}",
     )
     _button(
         draw,
@@ -108,7 +120,9 @@ def page_teach(draw: Draw, s: RobotState) -> None:
 def page_behavior(draw: Draw, s: RobotState) -> None:
     header(draw, "STATUS", s)
     BIG.draw(draw, (0, 12), s.role)
-    (check_icon if s.gc_connected else cross_icon)(draw, W - 14, 13, 12)  # right of the longest role (DEFENDER)
+    (check_icon if s.gc_connected else cross_icon)(
+        draw, W - 14, 13, 12
+    )  # right of the longest role (DEFENDER)
     # Long addresses (more than 12 characters) do not fit in the big font
     if BIG.width(s.ip) <= W:
         BIG.draw(draw, (0, 40), s.ip)
@@ -121,7 +135,11 @@ def page_network(draw: Draw, s: RobotState) -> None:
     header(draw, "NET", s)
     lan = s.lan
     NORMAL.draw(draw, (0, 15), "LAN")
-    NORMAL.draw(draw, (30, 15), "-" if lan is None else (lan.ip or "no IP") if lan.up else "no cable")
+    NORMAL.draw(
+        draw,
+        (30, 15),
+        "-" if lan is None else (lan.ip or "no IP") if lan.up else "no cable",
+    )
 
     wlan = s.wlan
     connected = wlan is not None and wlan.up and wlan.ssid is not None
@@ -153,30 +171,61 @@ def page_system(draw: Draw, s: RobotState) -> None:
             text_right(draw, W - 1, y, _num(temp) + "C")
 
 
-# Battery: percentage of the last hour as a graph, below it voltage, current, power and temperature
+# "42M" or "1H35M", ">9H" for very long times (an estimate; the font has no usable "~")
+def _duration(seconds: float) -> str:
+    minutes = round(seconds / 60)
+    if minutes >= 600:
+        return ">9H"
+    return f"{minutes}M" if minutes < 60 else f"{minutes // 60}H{minutes % 60:02d}M"
+
+
+# Battery: voltage of the last hour as a graph (scaled to the data, the low-battery threshold is the dashed line),
+# below it the estimated time left, voltage, current, power and temperature
 def page_battery(draw: Draw, s: RobotState) -> None:
     header(draw, "BATTERY", s)
     x0, x1, top, bottom = 18, W - 1, 12, 38
     height = bottom - top
-    SMALL.draw(draw, (0, top), "100")
-    SMALL.draw(draw, (0, (top + bottom) // 2 - 2), "50")
-    SMALL.draw(draw, (6, bottom - 4), "0")
+    hist = s.voltage_history
+    low = math.floor(min([*hist, LOW_BATTERY_VOLTAGE]) - 0.5)
+    high = max(math.ceil(max(hist, default=LOW_BATTERY_VOLTAGE) + 0.5), low + 2)
+
+    def to_y(volts: float) -> int:
+        return bottom - round(
+            (min(max(volts, low), high) - low) / (high - low) * height
+        )
+
+    SMALL.draw(draw, (0, top), str(high))
+    SMALL.draw(draw, (0, bottom - 4), str(low))
     draw.line((x0 - 2, top, x0 - 2, bottom), fill=1)
     draw.line((x0 - 2, bottom, x1, bottom), fill=1)
-    _dashed(draw, x0, x1, (top + bottom) // 2)
-    hist = s.battery_history
+    _dashed(draw, x0, x1, to_y(LOW_BATTERY_VOLTAGE))
     step = (x1 - x0) / (60 * 60 / BATTERY_SAMPLE_S - 1)
-    pts = [(x1 - round((len(hist) - 1 - i) * step), bottom - round(min(100, v) / 100 * height)) for i, v in enumerate(hist)]
+    pts = [
+        (x1 - round((len(hist) - 1 - i) * step), to_y(v)) for i, v in enumerate(hist)
+    ]
     if len(pts) > 1:
         draw.line(pts, fill=1)
     elif pts:
         draw.point(pts[0], fill=1)
     else:
-        text_center(draw, 22, "NO DATA", SMALL, x0=x0)
+        text_center(
+            draw, 14, "NO DATA", SMALL, x0=x0
+        )  # above the dashed line, which is at 18 V
     SMALL.draw(draw, (x0, 41), "-1H")
     text_right(draw, x1, 41, "NOW", SMALL)
     b = s.battery
-    NORMAL.draw(draw, (0, 50), f"{volt(b.voltage_v)} {_num(b.current_a, '{:.1f}')}A {_num(b.power_w)}W {_num(b.temp_c)}C")
+    left = s.battery_time_left_s
+    if b.bms_error:
+        text_center(draw, 41, f"BMS ERROR {b.bms_error}", SMALL)
+    else:
+        text_center(
+            draw, 41, "-- LEFT" if left is None else f"{_duration(left)} LEFT", SMALL
+        )
+    NORMAL.draw(
+        draw,
+        (0, 50),
+        f"{volt(b.voltage_v)} {_num(b.current_a, '{:.1f}')}A {_num(b.power_w)}W {_num(b.temp_c)}C",
+    )
 
 
 # Left to right: two pages left of STATUS, then STATUS in the middle, two pages right of it
