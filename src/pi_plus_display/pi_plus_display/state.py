@@ -21,9 +21,7 @@ LOW_BATTERY_VOLTAGE = 18.0  # [V] same threshold as battery.voltage_threshold in
 # For the estimate of the remaining time: the voltage counts as a linear scale from LOW_BATTERY_VOLTAGE (empty) to
 # BATTERY_FULL_V (full), and the energy in between is BATTERY_CAPACITY_WH, spent at the averaged power draw.
 BATTERY_FULL_V = 25.2  # [V] a fully charged 6S Li-ion pack, 4.2 V per cell. ASSUMPTION: adjust to the real pack
-BATTERY_CAPACITY_WH = (
-    97.0  # [Wh] specification of the Mini Pi+ battery (vendor documentation)
-)
+BATTERY_CAPACITY_WH = 97.0  # [Wh] specification of the Mini Pi+ battery (vendor documentation)
 POWER_AVERAGE_S = 120.0  # time constant of the averaged power draw
 MIN_POWER_FOR_ESTIMATE_W = 5.0  # below this (standing idle) there is no useful estimate
 
@@ -32,7 +30,7 @@ MIN_POWER_FOR_ESTIMATE_W = 5.0  # below this (standing idle) there is no useful 
 class TeachMode(IntEnum):
     OFF = 0
     HOLD = 1
-    ON = 2
+    TEACH = 2
 
 
 # The two buttons on the teach page
@@ -51,11 +49,7 @@ class Battery:
 
     @property
     def power_w(self) -> float | None:
-        return (
-            None
-            if self.voltage_v is None or self.current_a is None
-            else self.voltage_v * self.current_a
-        )
+        return None if self.voltage_v is None or self.current_a is None else self.voltage_v * self.current_a
 
 
 def _round(value: float | None) -> int | None:
@@ -64,18 +58,14 @@ def _round(value: float | None) -> int | None:
 
 @dataclass
 class RobotState:
-    clock: Callable[[], float] = field(
-        default=time.monotonic, repr=False
-    )  # time source in seconds
+    clock: Callable[[], float] = field(default=time.monotonic, repr=False)  # time source in seconds
     gc_connected: bool = False
 
     # Behaviour
     role: str = "-"
 
     teach_mode: TeachMode = TeachMode.OFF
-    teach_button: TeachButton = (
-        TeachButton.TEACH
-    )  # the selected button on the teach page
+    teach_button: TeachButton = TeachButton.TEACH  # the selected button on the teach page
     cheering: bool = False  # the cheering animation is playing
 
     # Battery and the history of its voltage [V]: one value per BATTERY_SAMPLE_S, oldest first
@@ -93,19 +83,11 @@ class RobotState:
 
     def __post_init__(self) -> None:
         self._cpu = hw.CpuMeter()
-        self._game_controller = (
-            ""  # message of the diagnostic ".../Game Controller", e.g. "Connected"
-        )
-        self._diagnostics_at: float | None = (
-            None  # receive time of the last diagnostics
-        )
+        self._game_controller = ""  # message of the diagnostic ".../Game Controller", e.g. "Connected"
+        self._diagnostics_at: float | None = None  # receive time of the last diagnostics
         self._next_hw_poll = 0.0
-        self._battery_at: float | None = (
-            None  # receive time of the last battery voltage
-        )
-        self._power_avg: float | None = (
-            None  # power draw [W], smoothed over about POWER_AVERAGE_S
-        )
+        self._battery_at: float | None = None  # receive time of the last battery voltage
+        self._power_avg: float | None = None  # power draw [W], smoothed over about POWER_AVERAGE_S
         self._power_avg_at: float | None = None
         self._last_battery_sample: float | None = None
 
@@ -114,9 +96,7 @@ class RobotState:
     # IP address for the header: Wi-Fi first, then the wired connection
     @property
     def ip(self) -> str:
-        return next(
-            (link.ip for link in (self.wlan, self.lan) if link and link.ip), "-"
-        )
+        return next((link.ip for link in (self.wlan, self.lan) if link and link.ip), "-")
 
     # Estimated time until the battery is empty (LOW_BATTERY_VOLTAGE) in seconds at the recent average power draw;
     # None while the voltage or the power is unknown or the robot is nearly idle. Only a rough guess: the voltage of a
@@ -126,9 +106,7 @@ class RobotState:
         voltage, power = self.battery.voltage_v, self._power_avg
         if voltage is None or power is None or power < MIN_POWER_FOR_ESTIMATE_W:
             return None
-        charge = (voltage - LOW_BATTERY_VOLTAGE) / (
-            BATTERY_FULL_V - LOW_BATTERY_VOLTAGE
-        )
+        charge = (voltage - LOW_BATTERY_VOLTAGE) / (BATTERY_FULL_V - LOW_BATTERY_VOLTAGE)
         return min(1.0, max(0.0, charge)) * BATTERY_CAPACITY_WH / power * 3600
 
     # ------------------------------------------------------------- Inputs from the node
@@ -159,18 +137,13 @@ class RobotState:
     def update(self) -> None:
         now = self.clock()
         # The diagnostics of the GC client count as long as diagnostics keep arriving
-        fresh = (
-            self._diagnostics_at is not None
-            and now - self._diagnostics_at < GC_TIMEOUT_S
-        )
+        fresh = self._diagnostics_at is not None and now - self._diagnostics_at < GC_TIMEOUT_S
         self.gc_connected = self._game_controller == "Connected" and fresh
         if now >= self._next_hw_poll:
             self._next_hw_poll = now + HW_POLL_S
             self._poll_hardware()
         if self._battery_at is None or now - self._battery_at > BATTERY_TIMEOUT_S:
-            self.battery.voltage_v = self.battery.current_a = self.battery.temp_c = (
-                None  # the BMS error stays
-            )
+            self.battery.voltage_v = self.battery.current_a = self.battery.temp_c = None  # the BMS error stays
         self._sample_battery(now)
         self._average_power(now)
 
@@ -182,19 +155,14 @@ class RobotState:
         if self._power_avg is None or self._power_avg_at is None:
             self._power_avg = power
         else:
-            self._power_avg += min(
-                1.0, (now - self._power_avg_at) / POWER_AVERAGE_S
-            ) * (power - self._power_avg)
+            self._power_avg += min(1.0, (now - self._power_avg_at) / POWER_AVERAGE_S) * (power - self._power_avg)
         self._power_avg_at = now
 
     def _sample_battery(self, now: float) -> None:
         voltage = self.battery.voltage_v
         if voltage is None:
             return
-        if (
-            self._last_battery_sample is not None
-            and now - self._last_battery_sample < BATTERY_SAMPLE_S
-        ):
+        if self._last_battery_sample is not None and now - self._last_battery_sample < BATTERY_SAMPLE_S:
             return
         self._last_battery_sample = now
         self.voltage_history.append(voltage)
