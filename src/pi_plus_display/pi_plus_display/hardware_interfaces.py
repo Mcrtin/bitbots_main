@@ -71,20 +71,37 @@ def _temperature_sensors() -> list[tuple[str, float]]:
     for chip in sorted((SYS / "class/hwmon").glob("hwmon*")):
         for temp_input in sorted(chip.glob("temp*_input")):
             if (milli := _read_int(temp_input)) is not None:
-                label = _read_text(temp_input.with_name(temp_input.name.replace("_input", "_label")))
+                label = _read_text(
+                    temp_input.with_name(temp_input.name.replace("_input", "_label"))
+                )
                 sensors.append((f"{_read_text(chip / 'name')} {label}", milli / 1000))
     return sensors
 
 
 # Parts of sensor names (lowercase) that belong to the CPU: Intel (coretemp, x86_pkg_temp), AMD (k10temp,
 # zenpower, Tctl/Tdie), ARM boards (cpu-thermal, soc-thermal, ...)
-CPU_SENSORS = ("coretemp", "x86_pkg_temp", "k10temp", "zenpower", "tctl", "tdie", "package", "cpu", "soc")
+CPU_SENSORS = (
+    "coretemp",
+    "x86_pkg_temp",
+    "k10temp",
+    "zenpower",
+    "tctl",
+    "tdie",
+    "package",
+    "cpu",
+    "soc",
+    "cpu-therm",
+)
 
 
 # Hottest CPU temperature in degrees Celsius; None if no sensor looks like a CPU (better to show nothing than
 # the sensor of a graphics card or SSD). Nonsensical values (<= 0 or >= 150 degrees) do not count.
 def cpu_temperature() -> float | None:
-    temps = [t for name, t in _temperature_sensors() if any(k in name.lower() for k in CPU_SENSORS) and 0 < t < 150]
+    temps = [
+        t
+        for name, t in _temperature_sensors()
+        if any(k in name.lower() for k in CPU_SENSORS) and 0 < t < 150
+    ]
     return max(temps) if temps else None
 
 
@@ -128,7 +145,9 @@ def ipv4_addresses() -> dict[str, str]:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         for name in names:
             try:
-                response = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack("256s", name.encode()[:15]))
+                response = fcntl.ioctl(
+                    sock.fileno(), 0x8915, struct.pack("256s", name.encode()[:15])
+                )
                 result[name] = socket.inet_ntoa(response[20:24])
             except OSError:
                 continue  # no IPv4 address or interface disappeared
@@ -138,7 +157,11 @@ def ipv4_addresses() -> dict[str, str]:
 # Hottest temperature of the sensors named like a GPU: AMD (amdgpu: edge, junction, mem), Jetson (gpu-thermal).
 # If there is an "edge" sensor, only the edge counts (it is the one tools like radeontop show).
 def gpu_temperature() -> float | None:
-    temps = [(name.lower(), t) for name, t in _temperature_sensors() if "gpu" in name.lower() and 0 < t < 150]
+    temps = [
+        (name.lower(), t)
+        for name, t in _temperature_sensors()
+        if any(k in name.lower() for k in ["gpu", "gpu-therm"]) and 0 < t < 150
+    ]
     edge = [t for name, t in temps if "edge" in name]
     return max(edge or [t for _, t in temps], default=None)
 
@@ -146,7 +169,10 @@ def gpu_temperature() -> float | None:
 # Load of an AMD GPU in percent (amdgpu driver), None without one
 def _amd_gpu_percent() -> int | None:
     for chip in sorted((SYS / "class/hwmon").glob("hwmon*")):
-        if _read_text(chip / "name") == "amdgpu" and (percent := _read_int(chip / "device/gpu_busy_percent")) is not None:
+        if (
+            _read_text(chip / "name") == "amdgpu"
+            and (percent := _read_int(chip / "device/gpu_busy_percent")) is not None
+        ):
             return percent
     return None
 
@@ -157,9 +183,15 @@ JETSON_GPUS = ("gpu", "ga10b", "gv11b", "gp10b")
 
 # Load of a Jetson GPU in percent: the load file of the GPU device holds tenths of a percent (0..1000)
 def _jetson_gpu_percent() -> int | None:
-    candidates = [*SYS.glob("devices/platform/*/load"), *SYS.glob("devices/platform/*/*/load"), SYS / "devices/gpu.0/load"]
+    candidates = [
+        *SYS.glob("devices/platform/*/load"),
+        SYS / "devices/gpu.0/load",
+    ]
     for load in candidates:
-        if any(k in load.parent.name for k in JETSON_GPUS) and (value := _read_int(load)) is not None:
+        if (
+            any(k in load.parent.name for k in JETSON_GPUS)
+            and (value := _read_int(load)) is not None
+        ):
             return round(value / 10)
     return None
 
@@ -168,7 +200,9 @@ def gpu() -> Gpu:
     percent = _amd_gpu_percent()
     if percent is None:
         percent = _jetson_gpu_percent()
-    return Gpu(None if percent is None else max(0, min(100, percent)), gpu_temperature())
+    return Gpu(
+        None if percent is None else max(0, min(100, percent)), gpu_temperature()
+    )
 
 
 def _first(links: list[Link]) -> Link | None:
@@ -189,7 +223,15 @@ def network() -> tuple[Link | None, Wlan | None]:
         # "unknown" is reported by interfaces without link detection that are running anyway
         up = _read_text(base / "operstate") in ("up", "unknown")
         if (base / "wireless").is_dir() or name.startswith("wl"):
-            wlans.append(Wlan(name, up, ips.get(name), wifi_ssid(name) if up else None, _wifi_rssi(name) if up else None))
+            wlans.append(
+                Wlan(
+                    name,
+                    up,
+                    ips.get(name),
+                    wifi_ssid(name) if up else None,
+                    _wifi_rssi(name) if up else None,
+                )
+            )
         elif name.startswith(("en", "eth")):
             lans.append(Link(name, up, ips.get(name)))
     wlan = _first(wlans)
@@ -205,7 +247,9 @@ class CpuMeter:
     def percent(self) -> float | None:
         try:
             fields = (PROC / "stat").read_text().splitlines()[0].split()
-            now = [int(v) for v in fields[1:9]]  # user nice system idle iowait irq softirq steal
+            now = [
+                int(v) for v in fields[1:9]
+            ]  # user nice system idle iowait irq softirq steal
         except (OSError, ValueError, IndexError):
             return None
         prev, self._last = self._last, now
